@@ -44,12 +44,24 @@ for await (const unit of checkpointUnits(source)) {
       assert.ok(value.stringBytes <= 256);
       names[value.attribute] = Buffer.from(await source.readAt(value.offset, value.stringBytes)).toString();
     }
+    if (!value.path.length && value.kind === 'integer' &&
+        ['primarystat', 'attacktype', 'percentagehpretreat', 'mjpsupporthealthlevel'].includes(value.attribute.toLowerCase()))
+      names[value.attribute.toLowerCase()] = value.value;
   }
+  // The instant-level planner and normal level-up scripts update these same
+  // native PRIM fields. Read the saved values, independent of the UI display.
+  const stat = i => attributes.get(0x00565041 + i * 0x1000000);
+  const combat = names.subtype?.toLowerCase() === 'hero' ? {
+    strength: stat(0), intelligence: stat(1), artifice: stat(2), vitality: stat(3),
+    primaryValue: attributes.get(names.primarystat),
+    melee: stat(5), ranged: stat(6), parry: stat(7), dodge: stat(9),
+    sight: attributes.get(0x03555041), range: stat(14),
+  } : undefined;
   const resource = Buffer.alloc(4); resource.writeUInt32LE(unit.primary.description);
   rows.push({id: unit.primary.words[1], family: unit.family, resource: resource.toString(),
     hp: attributes.get(0x00555041), maxHp: attributes.get(0x01555041),
     completed: attributes.get(0x01425041), level: attributes.get(0x0b565041),
-    agent, savedAiValues: values, ...names});
+    agent, savedAiValues: values, ...names, combat});
 }
 const living = rows.filter(row => row.hp > 0);
 const buildings = living.filter(row => row.family === 'BLDG');

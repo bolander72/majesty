@@ -19,6 +19,17 @@ PAINT_LOADING = '''rootPreparation.then(async games => {
   rootController.signal.throwIfAborted();
   return ('''
 
+OPTIONAL_MODULES = '''<script type="module" src="../world/native.mjs"></script>
+<script type="module" src="../world/resources.mjs"></script>'''
+
+# Both modules previously ran unconditionally. Keep validation of all query
+# modes (including malformed Frontier routes) while skipping the graph at /.
+LOAD_ON_REQUEST = '''<script type="module">
+if (location.search) import("../world/native.mjs");
+if (new URLSearchParams(location.search).get("RECOMP_MEMORY_DEBUG") === "1")
+  import("../world/resources.mjs");
+</script>'''
+
 LEGACY_ENTRY = '''<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -45,9 +56,12 @@ def install(root, output):
     html = inputs['static/index.html']
     start = 'rootPreparation.then(games => { preparedRootGames = games; return ('
     if (html.count('</head>') != 1 or html.count('id="startup-art"') != 1
-            or html.count(start) != 1):
+            or html.count(start) != 1 or html.count(OPTIONAL_MODULES) != 1
+            or html.count('Module.callMain(') != 1):
         raise ValueError('Review the centered root loading template')
     html = html.replace(start, PAINT_LOADING, 1)
+    html = html.replace(OPTIONAL_MODULES, LOAD_ON_REQUEST, 1)
+    html = html.replace('Module.callMain(', 'performance.mark("majesty-engine-start");\n      Module.callMain(', 1)
     (output / pages[0]).write_text(html.replace('</head>', CENTERING + '</head>', 1))
     # Legacy links keep their selected save profile and fragment, but never
     # initialize a second player or bypass the root loading/preparation flow.

@@ -62,7 +62,19 @@ export async function buildDerivedFiles(baseFiles, recipe, {fetchFile = fetch, s
     if (expected ? !original || await hashFile(original.file) !== expected : original)
       throw Error('The source already includes modified content; it was preserved.');
   }
+  const verified = new Map();
   for (const patch of recipe.patches) {
+    signal?.throwIfAborted();
+    // Data and DataMX share large immutable resources. Verify each unique
+    // payload once per installation while keeping both destination paths.
+    const name = patch.path.split('/').at(-1);
+    const cached = verified.get(patch.sha256);
+    if (cached) {
+      if (cached.size !== patch.bytes) throw Error('Content patch size differs.');
+      const file = cached.name === name ? cached : new File([cached], name);
+      files.set(patch.path, {path: patch.path, file});
+      continue;
+    }
     const response = await fetchFile(patch.url, {signal, credentials: 'omit'});
     if (!response.ok) throw Error('The content could not be downloaded.');
     // Refuse responses larger than each source-bound resource before
@@ -79,9 +91,10 @@ export async function buildDerivedFiles(baseFiles, recipe, {fetchFile = fetch, s
         chunks.push(next.value);
       }
     } catch (error) { await reader.cancel().catch(() => {}); throw error; }
-    const file = new File(chunks, patch.path.split('/').at(-1));
+    const file = new File(chunks, name);
     if (bytes !== patch.bytes || await hashFile(file) !== patch.sha256)
       throw Error('Content patch verification failed.');
+    verified.set(patch.sha256, file);
     files.set(patch.path, {path: patch.path, file});
   }
   return [...files.values()];

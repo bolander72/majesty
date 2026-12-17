@@ -123,3 +123,33 @@ test('failure cleanup is idempotent, stops audio recovery and threads even when 
     stopAudio: () => calls.push('recovery'), stopThreads: () => calls.push('threads')});
   stop(); stop(); assert.deepEqual(calls, ['recovery', 'pause', 'threads', 'audio', 'gpu']);
 });
+
+test('same-turn callbacks share a fence only until the next queue operation', async () => {
+  const f = fixture(), queue = f.device.queue, observed = [];
+  queue.submit([]);
+  const a = queue.onSubmittedWorkDone();
+  a.then(() => observed.push(1));
+  queue.onSubmittedWorkDone().then(() => observed.push(2));
+  f.flush();
+  assert.equal(f.fences.length, 1);
+  for (const work of [
+    () => queue.submit([]),
+    () => queue.writeBuffer({}, 0, new Uint8Array(10)),
+    () => queue.writeTexture({texture: {format: 'rgba8unorm'}}, new Uint8Array(4), {}, [1, 1]),
+    () => queue.copyExternalImageToTexture({}, {}, [1, 1]),
+  ]) {
+    const old = queue.onSubmittedWorkDone();
+    work();
+    assert.notEqual(queue.onSubmittedWorkDone(), old);
+  }
+  assert.equal(f.fences.length, 5);
+  f.fences[0].resolve();
+  await Promise.resolve();
+  assert.deepEqual(observed, [1, 2]);
+  assert.equal(f.guard.snapshot().queuedOperations, 4);
+  f.flush();
+  assert.equal(f.fences.length, 6);
+  f.fences[5].resolve();
+  await Promise.resolve();
+  assert.equal(f.guard.snapshot().queuedOperations, 0);
+});

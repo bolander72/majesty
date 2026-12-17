@@ -67,6 +67,19 @@ export function guardGraphicsDevice(device, {fail, limits = GPU_LIMITS,
   let bytes = 0, operations = 0, submissions = 0;
   let peakBytes = 0, peakOperations = 0, peakSubmissions = 0;
   const queue = device.queue;
+  // The renderer registers several callbacks for the same submission. Share
+  // only the pending completion for the exact same queue prefix. Each caller
+  // still attaches its own callback, including the safety accounting below.
+  const completed = queue.onSubmittedWorkDone.bind(queue);
+  let pending;
+  const forget = () => { pending = undefined; };
+  Object.defineProperty(queue, 'onSubmittedWorkDone', {configurable: true, value() {
+    if (!pending) {
+      pending = completed();
+      queueMicrotask(forget);
+    }
+    return pending;
+  }});
   const failure = reason => {
     if (!closed) { closed = true; fail?.(reason); }
     throw Error(reason);
@@ -92,7 +105,7 @@ export function guardGraphicsDevice(device, {fail, limits = GPU_LIMITS,
   const schedule = () => {
     if (!closed && !scheduled && !waiting && operations) { scheduled = true; enqueue(drain); }
   };
-  const charge = (amount = 0, submitted = 0, resource = false) => {
+  const invoke = (method, args, amount = 0, submitted = 0, resource = false) => {
     if (closed) throw Error('The graphics session has stopped.');
     if (!Number.isSafeInteger(amount) || amount < 0 ||
         (resource && amount > limits.resourceBytes) || bytes + amount > limits.queuedBytes ||
@@ -102,11 +115,11 @@ export function guardGraphicsDevice(device, {fail, limits = GPU_LIMITS,
     peakBytes = Math.max(peakBytes, bytes); peakOperations = Math.max(peakOperations, operations);
     peakSubmissions = Math.max(peakSubmissions, submissions);
     schedule();
-    return () => { bytes -= amount; operations--; submissions -= submitted; };
-  };
-  const invoke = (method, args, amount = 0, submitted = 0, resource = false) => {
-    const undo = charge(amount, submitted, resource);
-    try { return method(...args); } catch (error) { undo(); throw error; }
+    if (!resource) forget(); // submit, writeBuffer, writeTexture or external copy
+    try { return method(...args); } catch (error) {
+      bytes -= amount; operations--; submissions -= submitted;
+      throw error;
+    }
   };
   // Keep the genuine WebIDL identities: GPUCanvasContext.configure rejects a
   // Proxy passed as its device even when every proxied method is bound.

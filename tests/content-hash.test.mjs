@@ -81,7 +81,16 @@ test('invalid inputs are refused without worker messages',async()=>{
   await assert.rejects(hasher.hash({size:100}),/Invalid/);assert.equal(worker.sent.length,0);hasher.close();
 });
 
-const player=await readFile(new URL('../upstream/majesty-recomp/kit/web/player/index.html',import.meta.url),'utf8');
+// A source checkout may have a pristine upstream kit. Exercise the same
+// player implementation that setup.sh installs, without changing the kit.
+let player=await readFile(new URL('../upstream/majesty-recomp/kit/web/player/index.html',import.meta.url),'utf8')
+  .catch(error => { if (error.code === 'ENOENT') return ''; throw error; });
+if (!player.includes('async function networkManifest(')) {
+  const patch=await readFile(new URL('../patches/recomp-kit-browser.patch',import.meta.url),'utf8');
+  const body=patch.match(/^\+async function networkManifest\([\s\S]*?^\+const networkDebug\b/m);
+  assert.ok(body, 'browser patch must supply the manifest function');
+  player=body[0].replace(/^\+/gm, '');
+}
 const original=player.slice(player.indexOf('async function networkManifest('),player.indexOf('\nconst networkDebug'));
 const staging=spawnSync('python3',['-c',"import runpy,sys; sys.stdout.write(runpy.run_path('scripts/stage-world.py')['bounded_hashing'](sys.stdin.read()))"],{input:original,encoding:'utf8'});
 assert.equal(staging.status,0,staging.stderr);
@@ -135,4 +144,21 @@ test('mod changes still alter compatibility, host engine rebuilds do not alter c
   assert.notEqual(before.session,rebuild.session);assert.equal(before.checkpoint,rebuild.checkpoint);
   const rules=await manifest(bounded,{ContentHasher:LocalHasher,search:'?RECOMP_RULE_FRONTIER_RESTORE=1'})(make('old'),game);
   assert.notEqual(before.session,rules.session);assert.equal(before.checkpoint,rules.checkpoint);
+});
+
+test('incremental SHA-256 handles unaligned subviews, partial blocks and padding boundaries', async () => {
+  const {Sha256} = await import('../web/world/sha256.mjs');
+  for (const size of [0, 1, 55, 56, 63, 64, 65, 119, 120, 127, 128, 129, 4097, 65539]) {
+    const bytes = data(size + 11).subarray(3, size + 3);
+    for (const chunk of [1, 13, 63, 64, 65, 201, 65536]) {
+      const hash = new Sha256();
+      for (let at = 0; at < size; at += chunk) {
+        hash.update(bytes.subarray(at, at + chunk));
+        hash.update(new Uint8Array());
+      }
+      assert.equal(hash.hex(), sha(bytes), `size ${size} / chunk ${chunk}`);
+      assert.throws(() => hash.update(bytes));
+      assert.throws(() => hash.hex());
+    }
+  }
 });

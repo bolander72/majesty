@@ -13,6 +13,7 @@ const rotate = (v,n) => (v>>>n)|(v<<(32-n));
 export class Sha256 {
   #state = new Uint32Array([0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]);
   #page = new Uint8Array(64);
+  #pageView = new DataView(this.#page.buffer);
   #words = new Uint32Array(64);
   #used = 0;
   #bytes = 0;
@@ -21,16 +22,27 @@ export class Sha256 {
     if (this.#finished || !(bytes instanceof Uint8Array) || this.#bytes+bytes.length>Number.MAX_SAFE_INTEGER/8)
       throw new Error('Invalid SHA-256 update');
     this.#bytes += bytes.length;
-    for(let at=0;at<bytes.length;) {
-      const n=Math.min(64-this.#used,bytes.length-at);
-      this.#page.set(bytes.subarray(at,at+n),this.#used);this.#used+=n;at+=n;
+    let at=0;
+    if(this.#used) {
+      at=Math.min(64-this.#used,bytes.length);
+      this.#page.set(bytes.subarray(0,at),this.#used);
+      this.#used+=at;
       if(this.#used===64){this.#block();this.#used=0;}
+    }
+    // Process full blocks in place. Only the partial block crosses updates.
+    if(at+64<=bytes.length) {
+      const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+      for(;at+64<=bytes.length;at+=64)this.#block(view,at);
+    }
+    if(at<bytes.length) {
+      this.#page.set(bytes.subarray(at));
+      this.#used=bytes.length-at;
     }
     return this;
   }
-  #block() {
-    const view=new DataView(this.#page.buffer),w=this.#words,s=this.#state;
-    for(let i=0;i<16;++i)w[i]=view.getUint32(i*4,false);
+  #block(view=this.#pageView,offset=0) {
+    const w=this.#words,s=this.#state;
+    for(let i=0;i<16;++i)w[i]=view.getUint32(offset+i*4,false);
     for(let i=16;i<64;++i){const a=w[i-15],b=w[i-2];w[i]=w[i-16]+(rotate(a,7)^rotate(a,18)^(a>>>3))+w[i-7]+(rotate(b,17)^rotate(b,19)^(b>>>10));}
     let a=s[0],b=s[1],c=s[2],d=s[3],e=s[4],f=s[5],g=s[6],h=s[7];
     for(let i=0;i<64;++i){
@@ -45,7 +57,7 @@ export class Sha256 {
     this.#finished=true;this.#page[this.#used++]=0x80;
     if(this.#used>56){this.#page.fill(0,this.#used);this.#block();this.#used=0;}
     this.#page.fill(0,this.#used);
-    const bits=this.#bytes*8,view=new DataView(this.#page.buffer);
+    const bits=this.#bytes*8,view=this.#pageView;
     view.setUint32(56,Math.floor(bits/0x100000000),false);view.setUint32(60,bits>>>0,false);this.#block();
     return Array.from(this.#state,v=>v.toString(16).padStart(8,'0')).join('');
   }
