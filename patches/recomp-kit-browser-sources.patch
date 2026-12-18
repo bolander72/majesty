@@ -1,0 +1,2091 @@
+diff --git a/dx/directplay.cpp b/dx/directplay.cpp
+new file mode 100644
+index 0000000..6a48d0b
+--- /dev/null
++++ b/dx/directplay.cpp
+@@ -0,0 +1,1840 @@
++// DirectPlay 4 ANSI ABI over the browser transport. The transport replaces
++// the service provider; the guest still owns simulation and packet contents.
++#include "com.h"
++#include "dx.h"
++#include "directplay_transport.h"
++#include "../runtime/win32.h"
++#include "../runtime/native_seam.h"
++#include <algorithm>
++#include <array>
++#include <deque>
++#include <string>
++#include <vector>
++#include "../runtime/memory.h"
++#include <cstring>
++#include <iterator>
++#include <map>
++
++namespace {
++// SDK GUIDs, in the byte order of a Win32 GUID in guest memory.
++constexpr uint8_t directplay_class[16] = {0x20, 0x6d, 0xeb, 0xd1, 0x23, 0x89, 0xd0, 0x11,
++                                          0x9d, 0x97, 0,    0xa0, 0xc9, 0x0a, 0x43, 0xcb};
++constexpr uint8_t directplay4a_iid[16] = {0x31, 0xc5, 0xb1, 0x0a, 0x45, 0x47, 0xd1, 0x11,
++                                          0xa7, 0xa1, 0,    0,    0xf8, 3,    0xab, 0xfc};
++// Existing games identify the TCP/IP provider by GUID before reading its name.
++// This compatibility identity does not imply raw sockets in the browser.
++constexpr uint8_t tcpip_provider[16] = {0xe0, 0x5e, 0xe9, 0x36, 0x77, 0x85, 0xcf, 0x11,
++                                        0x96, 0x0c, 0,    0x80, 0xc7, 0x53, 0x4e, 0x82};
++constexpr uint32_t dp_uninitialized = 0x88770140u;
++constexpr uint8_t lobby_class[16] = {0x10, 0xf8, 0xe8, 0x2f, 0xa5, 0xb2, 0xd0, 0x11,
++                                     0xa7, 0x87, 0,    0,    0xf8, 3,    0xab, 0xfc};
++constexpr uint8_t lobby3a_iid[16] = {0x91, 0x24, 0xb7, 0x2d, 0x2c, 0x65, 0xd1, 0x11,
++                                     0xa7, 0xa8, 0,    0,    0xf8, 3,    0xab, 0xfc};
++constexpr uint8_t address_provider[16] = {0xc0, 0x16, 0xd9, 0x07, 0xaf, 0xe0, 0xcf, 0x11,
++                                          0x9c, 0x4e, 0,    0xa0, 0xc9, 5,    0x42, 0x5e};
++// Wire v1 uses little-endian words and bounded length-prefixed byte strings.
++// No guest pointer crosses the network. All state below belongs to the baton
++// holder; browser callbacks only signal the supplied event through the runtime.
++using Bytes = std::vector<uint8_t>;
++constexpr uint32_t wire_magic = 0x31525044; // DPR1
++constexpr uint32_t no_connection = 0x887700aa, buffer_small = 0x8877001e;
++constexpr uint32_t no_messages = 0x887700be, session_lost = 0x88770136;
++constexpr uint32_t wire_limit = 66560, queue_limit = 2 * 1024 * 1024;
++// Small-packet file transfers can generate thousands of async completions
++// before the application resumes Receive. Bound entries separately from bytes
++// without rejecting a sub-2-MiB transfer merely because it exceeds 256 chunks.
++constexpr size_t queue_message_limit = 4096;
++enum WireOp : uint32_t {
++    Hello = 1,
++    List = 2,
++    Create = 3,
++    Join = 4,
++    PlayerCreate = 5,
++    Send = 6,
++    Leave = 7,
++    SessionSet = 8,
++    DataSet = 9,
++    NameSet = 10,
++    PlayerDestroy = 11,
++    Barrier = 12,
++    Checkpoint = 13,
++    SessionEvent = 101,
++    PlayerEvent = 102,
++    DestroyEvent = 103,
++    DataEvent = 104,
++    NameEvent = 105,
++    PacketEvent = 106,
++    LostEvent = 107,
++    SendAck = 108,
++    BarrierEvent = 109,
++    CheckpointEvent = 110
++};
++uint32_t word(const Bytes &b, size_t at) {
++    return uint32_t(b[at]) | uint32_t(b[at + 1]) << 8 | uint32_t(b[at + 2]) << 16 |
++           uint32_t(b[at + 3]) << 24;
++}
++void put(Bytes &b, uint32_t v) {
++    for (int i = 0; i < 4; ++i)
++        b.push_back(uint8_t(v >> (i * 8)));
++}
++void patch(Bytes &b, size_t at, uint32_t v) {
++    for (int i = 0; i < 4; ++i)
++        b[at + i] = uint8_t(v >> (i * 8));
++}
++void string_put(Bytes &b, const std::string &s) {
++    put(b, uint32_t(s.size()));
++    b.insert(b.end(), s.begin(), s.end());
++}
++struct Reader {
++    const Bytes &b;
++    size_t at = 0;
++    bool valid = true;
++    Bytes bytes(size_t n) {
++        if (n > b.size() - at) {
++            valid = false;
++            return {};
++        }
++        Bytes out(b.begin() + at, b.begin() + at + n);
++        at += n;
++        return out;
++    }
++    uint32_t u32() {
++        if (b.size() - at < 4) {
++            valid = false;
++            return 0;
++        }
++        uint32_t v = word(b, at);
++        at += 4;
++        return v;
++    }
++    std::string str(size_t max = 255) {
++        uint32_t n = u32();
++        if (!valid || n > max) {
++            valid = false;
++            return {};
++        }
++        Bytes v = bytes(n);
++        if (std::find(v.begin(), v.end(), 0) != v.end())
++            valid = false;
++        return std::string(v.begin(), v.end());
++    }
++    bool done() const {
++        return valid && at == b.size();
++    }
++};
++struct Session {
++    Bytes desc;
++    std::string name, password;
++};
++struct Player {
++    uint32_t id = 0, flags = 0;
++    std::string short_name, long_name;
++    Bytes data, local_data;
++};
++struct Message {
++    uint32_t from = 0, to = 0;
++    Bytes bytes;
++    std::vector<uint32_t> pointers; // offsets containing relative pointers
++};
++// One independently acknowledged delivery lane per remote member. A notice owns
++// at most one chunk; empty providers allocate no checkpoint payload storage.
++constexpr uint32_t checkpoint_chunk = 16384, checkpoint_max = 64 * 1024 * 1024;
++struct CheckpointLane {
++    uint32_t peer = 0, total = 0, offset = 0, next = 1;
++    uint32_t waiting = UINT32_MAX, waiting_action = UINT32_MAX;
++    uint32_t notice_action = 0, notice_value = 0;
++    bool pending = false, completed = false;
++    Bytes payload;
++};
++struct ProviderState {
++    bool initialized = false, hello = false, joined = false, lost = false, rejected = false;
++    uint64_t epoch = 0;
++    bool host = false, barrier_enabled = false, barrier_negotiating = false;
++    bool barrier_ready_sent = false, barrier_loaded_sent = false;
++    recomp_network_barrier_v1 barrier{};
++    bool checkpoint_enabled = false, checkpoint_negotiating = false;
++    std::array<CheckpointLane, 3> checkpoint_lanes{};
++    uint32_t checkpoint_next = 0;
++    OsWebSocket *socket = nullptr;
++    uint32_t request = 0, local_player = 0, event = 0, rx_sequence = 0, tx_sequence = 0;
++    Session session;
++    std::map<uint32_t, Player> players;
++    std::map<uint32_t, Bytes> replies;
++    std::deque<Message> messages;
++    std::map<uint32_t, Message> completions;
++    size_t queued_bytes = 0;
++    // One bounded transport scratch area per live provider. Empty polls must
++    // not allocate and zero the maximum wire packet on every game tick.
++    Bytes receive_storage;
++};
++const DirectPlayTransport default_transport = {os_websocket_open,       os_websocket_state,
++                                               os_websocket_send,       os_websocket_receive,
++                                               os_websocket_set_notify, os_websocket_close};
++DirectPlayTransport transport = default_transport;
++std::map<uint32_t, ProviderState> providers;
++uint64_t next_session_epoch = 1;
++void notify_event(uintptr_t event) {
++    guest_event_signal_from_host(uint32_t(event));
++}
++void clear_checkpoint(ProviderState &s) {
++    for (auto &lane : s.checkpoint_lanes)
++        lane = {};
++    s.checkpoint_next = 0;
++}
++bool checkpoint_finished(const ProviderState &s) {
++    return std::all_of(s.checkpoint_lanes.begin(), s.checkpoint_lanes.end(),
++                       [](const auto &lane) { return !lane.peer || lane.completed; });
++}
++void clear_barrier(ProviderState &s) {
++    s.checkpoint_enabled = s.checkpoint_negotiating = false;
++    clear_checkpoint(s);
++    s.barrier_enabled = s.barrier_negotiating = false;
++    s.barrier_ready_sent = s.barrier_loaded_sent = false;
++    s.barrier = {};
++}
++void close_transport(ProviderState &s) {
++    clear_barrier(s);
++    if (s.socket) {
++        transport.notify(s.socket, nullptr, 0);
++        transport.close(s.socket);
++    }
++    s.socket = nullptr;
++    s.hello = false;
++    Bytes{}.swap(s.receive_storage);
++}
++void dp_destroy(ComObj *o) {
++    auto i = providers.find(o->id);
++    if (i != providers.end()) {
++        close_transport(i->second);
++        providers.erase(i);
++    }
++}
++ProviderState *provider(X86 *c) {
++    ComObj *o = com_this(arg(c, 0), IF_DIRECTPLAY4A);
++    if (!o)
++        return nullptr;
++    return &providers[o->id];
++}
++void queue(ProviderState &s, Message m) {
++    if (m.bytes.size() > queue_limit - s.queued_bytes || s.messages.size() >= queue_message_limit) {
++        s.lost = true;
++        close_transport(s);
++        s.messages.clear();
++        s.completions.clear();
++        Message failure;
++        put(failure.bytes, 0x31);
++        s.queued_bytes = failure.bytes.size();
++        s.messages.push_back(std::move(failure));
++        if (s.event)
++            notify_event(s.event);
++        fprintf(stderr, "[network] Session receive queue overflow\n");
++        return;
++    }
++    s.queued_bytes += m.bytes.size();
++    s.messages.push_back(std::move(m));
++    if (s.event)
++        notify_event(s.event);
++}
++void lost(ProviderState &s) {
++    if (s.lost)
++        return;
++    s.lost = true;
++    clear_barrier(s);
++    Message m;
++    put(m.bytes, 0x31);
++    queue(s, std::move(m));
++    fprintf(stderr, "[network] Session connection lost\n");
++}
++Session read_session(Reader &r) {
++    Session s;
++    s.desc = r.bytes(80);
++    s.name = r.str();
++    s.password = r.str(64);
++    if (s.desc.size() != 80 || word(s.desc, 0) != 80 || word(s.desc, 40) > 16 || word(s.desc, 48) ||
++        word(s.desc, 52))
++        r.valid = false;
++    return s;
++}
++Bytes session_wire(const Session &s) {
++    Bytes b = s.desc;
++    string_put(b, s.name);
++    string_put(b, s.password);
++    return b;
++}
++Player read_player(Reader &r) {
++    Player p;
++    p.id = r.u32();
++    p.flags = r.u32();
++    p.short_name = r.str();
++    p.long_name = r.str();
++    uint32_t n = r.u32();
++    if (n > 65536) {
++        r.valid = false;
++        return p;
++    }
++    p.data = r.bytes(n);
++    if (!p.id)
++        r.valid = false;
++    return p;
++}
++Bytes player_wire(const Player &p) {
++    Bytes b;
++    put(b, p.id);
++    put(b, p.flags);
++    string_put(b, p.short_name);
++    string_put(b, p.long_name);
++    put(b, uint32_t(p.data.size()));
++    b.insert(b.end(), p.data.begin(), p.data.end());
++    return b;
++}
++void append_string(Message &m, uint32_t field, const std::string &str) {
++    if (str.empty())
++        return;
++    patch(m.bytes, field, uint32_t(m.bytes.size()));
++    m.pointers.push_back(field);
++    m.bytes.insert(m.bytes.end(), str.begin(), str.end());
++    m.bytes.push_back(0);
++}
++Message session_message(const Session &s, uint32_t type = 0x104) {
++    Message m;
++    put(m.bytes, type);
++    m.bytes.insert(m.bytes.end(), s.desc.begin(), s.desc.end());
++    append_string(m, 52, s.name);
++    append_string(m, 56, s.password);
++    return m;
++}
++Message player_message(const Player &p, uint32_t type, uint32_t count) {
++    Message m;
++    if (type == 3) {
++        m.bytes.resize(48);
++        patch(m.bytes, 0, type);
++        patch(m.bytes, 4, 1);
++        patch(m.bytes, 8, p.id);
++        patch(m.bytes, 12, count);
++        patch(m.bytes, 20, uint32_t(p.data.size()));
++        patch(m.bytes, 24, 16);
++        patch(m.bytes, 44, p.flags & ~8u);
++        append_string(m, 32, p.short_name);
++        append_string(m, 36, p.long_name);
++        if (!p.data.empty()) {
++            patch(m.bytes, 16, uint32_t(m.bytes.size()));
++            m.pointers.push_back(16);
++            m.bytes.insert(m.bytes.end(), p.data.begin(), p.data.end());
++        }
++    } else if (type == 5) {
++        m.bytes.resize(52);
++        patch(m.bytes, 0, type);
++        patch(m.bytes, 4, 1);
++        patch(m.bytes, 8, p.id);
++        patch(m.bytes, 28, 16);
++        patch(m.bytes, 48, p.flags & ~8u);
++        append_string(m, 36, p.short_name);
++        append_string(m, 40, p.long_name);
++        for (int i = 0; i < 2; ++i) {
++            const Bytes &data = i ? p.data : p.local_data;
++            if (!data.empty()) {
++                uint32_t field = i ? 20 : 12;
++                patch(m.bytes, field, uint32_t(m.bytes.size()));
++                patch(m.bytes, field + 4, uint32_t(data.size()));
++                m.pointers.push_back(field);
++                m.bytes.insert(m.bytes.end(), data.begin(), data.end());
++            }
++        }
++    } else if (type == 0x102) {
++        m.bytes.resize(20);
++        patch(m.bytes, 0, type);
++        patch(m.bytes, 4, 1);
++        patch(m.bytes, 8, p.id);
++        patch(m.bytes, 16, uint32_t(p.data.size()));
++        if (!p.data.empty()) {
++            patch(m.bytes, 12, 20);
++            m.pointers.push_back(12);
++            m.bytes.insert(m.bytes.end(), p.data.begin(), p.data.end());
++        }
++    } else {
++        m.bytes.resize(28);
++        patch(m.bytes, 0, type);
++        patch(m.bytes, 4, 1);
++        patch(m.bytes, 8, p.id);
++        patch(m.bytes, 12, 16);
++        append_string(m, 20, p.short_name);
++        append_string(m, 24, p.long_name);
++    }
++    return m;
++}
++// Drain and decode on the guest thread. Reentrant RPC waits may receive another
++// request's reply; preserve it by request id, without invoking guest callbacks.
++bool read_barrier(ProviderState &s, Reader &r) {
++    recomp_network_barrier_v1 next{};
++    next.serial = r.u32();
++    next.stage = r.u32();
++    const std::string descriptor = r.str(sizeof next.descriptor);
++    next.player_count = r.u32();
++    if (next.player_count < 2 || next.player_count > 4)
++        return false;
++    for (uint32_t i = 0; i < next.player_count; ++i) {
++        next.players[i] = r.u32();
++        if (!next.players[i] || (i && next.players[i] <= next.players[i - 1]))
++            return false;
++    }
++    if (!r.done() || !next.serial || descriptor.empty() ||
++        !(s.barrier_enabled || s.barrier_negotiating) || s.lost || !s.joined || !s.local_player ||
++        s.players.size() != next.player_count)
++        return false;
++    unsigned index = 0;
++    for (const auto &[id, player] : s.players)
++        if (id != next.players[index++])
++            return false;
++    if (!std::binary_search(next.players, next.players + next.player_count, s.local_player))
++        return false;
++    next.descriptor_bytes = uint32_t(descriptor.size());
++    memcpy(next.descriptor, descriptor.data(), descriptor.size());
++    const auto &previous = s.barrier;
++    if (next.stage == 1) {
++        if (previous.stage == 1 || previous.stage == 2 || previous.serial == UINT32_MAX ||
++            next.serial != previous.serial + 1)
++            return false;
++        clear_checkpoint(s);
++        s.barrier_ready_sent = s.barrier_loaded_sent = false;
++    } else {
++        if (next.serial != previous.serial || next.player_count != previous.player_count ||
++            !std::equal(next.players, next.players + next.player_count, previous.players) ||
++            next.descriptor_bytes != previous.descriptor_bytes ||
++            memcmp(next.descriptor, previous.descriptor, next.descriptor_bytes))
++            return false;
++        if (!((next.stage == 2 && previous.stage == 1 && s.barrier_ready_sent &&
++               checkpoint_finished(s)) ||
++              (next.stage == 3 && previous.stage == 2 && s.barrier_loaded_sent) ||
++              (next.stage == 4 && previous.stage == 1)))
++            return false;
++    }
++    if (next.stage == 4)
++        clear_checkpoint(s);
++    s.barrier = next;
++    if (s.event)
++        notify_event(s.event);
++    return true;
++}
++CheckpointLane *checkpoint_lane(ProviderState &s, uint32_t peer) {
++    for (auto &lane : s.checkpoint_lanes)
++        if (lane.peer == peer)
++            return &lane;
++    return nullptr;
++}
++CheckpointLane *checkpoint_slot(ProviderState &s) {
++    for (auto &lane : s.checkpoint_lanes)
++        if (!lane.peer)
++            return &lane;
++    return nullptr;
++}
++bool checkpoint_peer(const ProviderState &s, uint32_t peer) {
++    return peer && peer != s.local_player &&
++           std::binary_search(s.barrier.players, s.barrier.players + s.barrier.player_count, peer);
++}
++// Decode separately from the original game's packet queue. Only the baton
++// holder consumes this inbox; no host callback writes a guest file or world.
++bool read_checkpoint(ProviderState &s, Reader &r) {
++    const uint32_t action = r.u32(), serial = r.u32(), from = r.u32(), to = r.u32();
++    if (!s.checkpoint_enabled || !s.barrier_enabled || s.lost || !s.joined ||
++        s.barrier.stage != 1 || serial != s.barrier.serial || to != s.local_player ||
++        !checkpoint_peer(s, from) || action > 5)
++        return false;
++    CheckpointLane *lane = checkpoint_lane(s, from);
++    if (action == 0) {
++        if (!s.host || lane || !r.done() || !(lane = checkpoint_slot(s)))
++            return false;
++        lane->peer = from;
++    } else {
++        if (!lane || lane->pending || lane->completed)
++            return false;
++        if (s.host) {
++            const uint32_t sequence = r.u32();
++            if (!r.done() || (action != 3 && action != 5) || lane->waiting == UINT32_MAX ||
++                sequence != lane->waiting ||
++                (action == 5 ? lane->waiting_action != 4
++                             : lane->waiting_action != 1 && lane->waiting_action != 2))
++                return false;
++            lane->waiting = lane->waiting_action = UINT32_MAX;
++            lane->completed = action == 5;
++            lane->notice_value = sequence;
++        } else {
++            if (lane->waiting != UINT32_MAX)
++                return false;
++            if (action == 1) {
++                const uint32_t total = r.u32();
++                if (!r.done() || lane->total || !total || total > checkpoint_max)
++                    return false;
++                lane->total = total;
++                lane->waiting = 0;
++                lane->notice_value = total;
++            } else if (action == 2) {
++                const uint32_t sequence = r.u32(), size = r.u32();
++                if (!r.valid || !lane->total || sequence != lane->next || !size ||
++                    size != std::min(checkpoint_chunk, lane->total - lane->offset))
++                    return false;
++                Bytes payload = r.bytes(size);
++                if (!r.done())
++                    return false;
++                lane->payload = std::move(payload);
++                lane->offset += size;
++                lane->next++;
++                lane->waiting = sequence;
++                lane->notice_value = sequence;
++            } else if (action == 4) {
++                const uint32_t sequence = r.u32();
++                if (!r.done() || !lane->total || lane->offset != lane->total ||
++                    sequence != lane->next)
++                    return false;
++                lane->waiting = sequence;
++                lane->notice_value = sequence;
++            } else
++                return false;
++            lane->waiting_action = action;
++        }
++    }
++    lane->notice_action = action;
++    lane->pending = true;
++    if (s.event)
++        notify_event(s.event);
++    return true;
++}
++void pump(ProviderState &s) {
++    if (!s.socket)
++        return;
++    if (s.receive_storage.empty())
++        s.receive_storage.resize(wire_limit);
++    for (int i = 0; i < 64; ++i) {
++        uint32_t n = 0;
++        int result = transport.receive(s.socket, s.receive_storage.data(), wire_limit, &n);
++        if (result == 0)
++            return;
++        if (result < 0 || n < 20 || n > wire_limit) {
++            lost(s);
++            close_transport(s);
++            return;
++        }
++        // Only actual incoming packets allocate. Replies and queued messages
++        // own their bytes; neither references storage overwritten by a poll.
++        Bytes b(s.receive_storage.begin(), s.receive_storage.begin() + n);
++        if (word(b, 0) != wire_magic || word(b, 4) != 1) {
++            lost(s);
++            close_transport(s);
++            return;
++        }
++        uint32_t op = word(b, 8), request = word(b, 12);
++        if (op & 0x80000000u) {
++            if (!request || s.replies.size() >= 16 || s.replies.count(request)) {
++                lost(s);
++                close_transport(s);
++                return;
++            }
++            s.replies.emplace(request, std::move(b));
++            continue;
++        }
++        Bytes body(b.begin() + 20, b.end());
++        Reader r{body};
++        if (op == SessionEvent) {
++            Session next = read_session(r);
++            if (r.done()) {
++                s.session = std::move(next);
++                queue(s, session_message(s.session));
++            }
++        } else if (op == PlayerEvent || op == DestroyEvent || op == DataEvent || op == NameEvent) {
++            uint32_t count = r.u32();
++            Player p = read_player(r);
++            if ((op == PlayerEvent || op == DestroyEvent) &&
++                (s.barrier.stage == 1 || s.barrier.stage == 2))
++                r.valid = false;
++            if (r.done()) {
++                if (s.session.desc.size() == 80)
++                    patch(s.session.desc, 44, count);
++                if (op == DestroyEvent) {
++                    auto it = s.players.find(p.id);
++                    if (it != s.players.end()) {
++                        p.local_data = it->second.local_data;
++                        s.players.erase(it);
++                    }
++                } else {
++                    auto it = s.players.find(p.id);
++                    if (it != s.players.end())
++                        p.local_data = it->second.local_data;
++                    if (p.id == s.local_player)
++                        p.flags |= 8;
++                    s.players[p.id] = p;
++                }
++                queue(s, player_message(p,
++                                        op == PlayerEvent    ? 3
++                                        : op == DestroyEvent ? 5
++                                        : op == DataEvent    ? 0x102
++                                                             : 0x103,
++                                        count));
++            }
++        } else if (op == PacketEvent) {
++            uint32_t sequence = r.u32();
++            Message m;
++            m.from = r.u32();
++            m.to = r.u32();
++            m.bytes = r.bytes(body.size() - r.at);
++            if (r.done() && sequence == s.rx_sequence + 1 && m.from && m.bytes.size() <= 65536) {
++                s.rx_sequence = sequence;
++                queue(s, std::move(m));
++            } else
++                r.valid = false;
++        } else if (op == SendAck) {
++            uint32_t sequence = r.u32();
++            if (r.done()) {
++                auto pending = s.completions.find(sequence);
++                if (pending != s.completions.end()) {
++                    Message completion = std::move(pending->second);
++                    s.completions.erase(pending);
++                    queue(s, std::move(completion));
++                }
++            }
++        } else if (op == BarrierEvent) {
++            if (request || word(b, 16) || !read_barrier(s, r))
++                r.valid = false;
++        } else if (op == CheckpointEvent) {
++            if (request || word(b, 16) || !read_checkpoint(s, r))
++                r.valid = false;
++        } else if (op == LostEvent && r.done())
++            lost(s);
++        else
++            r.valid = false;
++        if (!r.done()) {
++            lost(s);
++            close_transport(s);
++            return;
++        }
++    }
++}
++uint32_t rpc(ProviderState &s, uint32_t op, const Bytes &body, Bytes &reply) {
++    if (!s.initialized)
++        return dp_uninitialized;
++    if (s.lost && op != Leave)
++        return session_lost;
++    if (!s.socket) {
++        const char *url = recomp_env("NETWORK_URL");
++        if (!url || !*url)
++            return no_connection;
++        s.socket = transport.open(url, "recomp-directplay-v1");
++        if (!s.socket)
++            return no_connection;
++    }
++    uint64_t deadline = os_monotonic_ns() + 10000000000ull;
++    while (transport.state(s.socket) == OS_WS_CONNECTING && os_monotonic_ns() < deadline)
++        guest_sleep_ms(5);
++    if (transport.state(s.socket) != OS_WS_OPEN) {
++        close_transport(s);
++        return no_connection;
++    }
++    if (!s.hello && op != Hello) {
++        const char *manifest = recomp_env("NETWORK_MANIFEST");
++        if (!manifest || !*manifest)
++            return no_connection;
++        Bytes hello, answer;
++        string_put(hello, manifest);
++        uint32_t hr = rpc(s, Hello, hello, answer);
++        if (hr)
++            return hr;
++        s.hello = true;
++        fprintf(stderr, "[network] Browser relay connected\n");
++    }
++    uint32_t request = ++s.request;
++    if (!request)
++        return session_lost;
++    Bytes b;
++    put(b, wire_magic);
++    put(b, 1);
++    put(b, op);
++    put(b, request);
++    put(b, 0);
++    b.insert(b.end(), body.begin(), body.end());
++    if (b.size() > wire_limit || transport.send(s.socket, b.data(), uint32_t(b.size())) != 0)
++        return no_connection;
++    do {
++        pump(s);
++        auto i = s.replies.find(request);
++        if (i != s.replies.end()) {
++            b = std::move(i->second);
++            s.replies.erase(i);
++            if (word(b, 8) != (op | 0x80000000u)) {
++                lost(s);
++                return session_lost;
++            }
++            reply.assign(b.begin() + 20, b.end());
++            return word(b, 16);
++        }
++        if (!s.socket || s.lost)
++            return session_lost;
++        guest_sleep_ms(5);
++    } while (os_monotonic_ns() < deadline);
++    lost(s);
++    close_transport(s);
++    return 0x887700f0; // timeout invalidates uncertain state
++}
++bool guest_string(uint32_t p, std::string &out) {
++    out.clear();
++    if (!p)
++        return true;
++    for (uint32_t i = 0; i <= 255; ++i) {
++        if (!gm_valid(p, i + 1))
++            return false;
++        uint8_t ch = rd8(p + i);
++        if (!ch)
++            return true;
++        out.push_back(char(ch));
++    }
++    return false;
++}
++bool guest_session(uint32_t p, Session &s) {
++    if (!p || !gm_valid(p, 80) || rd32(p) != 80)
++        return false;
++    s.desc.assign(gm_ptr(p), gm_ptr(p) + 80);
++    if (!guest_string(rd32(p + 48), s.name) || !guest_string(rd32(p + 52), s.password))
++        return false;
++    patch(s.desc, 48, 0);
++    patch(s.desc, 52, 0);
++    return true;
++}
++bool guest_name(uint32_t p, Player &player) {
++    return !p ||
++           (gm_valid(p, 16) && rd32(p) == 16 && guest_string(rd32(p + 8), player.short_name) &&
++            guest_string(rd32(p + 12), player.long_name));
++}
++void dp_close(X86 *c) {
++    ProviderState *s = provider(c);
++    if (!s) {
++        com_ret(c, E_INVALIDARG);
++        return;
++    }
++    if (s->socket && s->joined && !s->lost) {
++        Bytes out;
++        rpc(*s, Leave, {}, out);
++    }
++    close_transport(*s);
++    *s = ProviderState{};
++    s->initialized = true;
++    com_ret(c, S_OK);
++}
++void dp_enum_sessions(X86 *c) {
++    ProviderState *s = provider(c);
++    Session filter;
++    uint32_t callback = arg(c, 3), context = arg(c, 4), flags = arg(c, 5);
++    if (!s || !guest_session(arg(c, 1), filter) || !callback || (flags & ~0xf3u)) {
++        com_ret(c, E_INVALIDARG);
++        return;
++    }
++    if (flags & 0x20) {
++        com_ret(c, S_OK);
++        return;
++    }
++    Bytes body(filter.desc.begin() + 24, filter.desc.begin() + 40), out;
++    put(body, flags);
++    uint32_t hr = rpc(*s, List, body, out);
++    if (hr) {
++        com_ret(c, hr);
++        return;
++    }
++    Reader r{out};
++    uint32_t count = r.u32();
++    if (count > 64) {
++        com_ret(c, E_FAIL);
++        return;
++    }
++    std::vector<Session> sessions;
++    for (uint32_t i = 0; i < count && r.valid; ++i)
++        sessions.push_back(read_session(r));
++    if (!r.done()) {
++        com_ret(c, E_FAIL);
++        return;
++    }
++    uint32_t mem = heap_alloc(1024, true, 16);
++    if (!mem) {
++        com_ret(c, E_OUTOFMEMORY);
++        return;
++    }
++    for (const Session &session : sessions) {
++        Message m = session_message(session); // omit the system-message type
++        memcpy(gm_ptr(mem), m.bytes.data() + 4, m.bytes.size() - 4);
++        for (uint32_t at : m.pointers)
++            wr32(mem + at - 4, mem + word(m.bytes, at) - 4);
++        wr32(mem + 1000, arg(c, 2));
++        uint32_t args[] = {mem, mem + 1000, 0, context};
++        if (!guest_call(c, callback, args, 4))
++            break;
++    }
++    // DPESC_TIMEDOUT ends enumeration; callbacks must not retain these pointers.
++    wr32(mem + 1000, 0);
++    uint32_t args[] = {0, mem + 1000, 1, context};
++    guest_call(c, callback, args, 4);
++    heap_free(mem);
++    com_ret(c, S_OK);
++}
++void dp_open(X86 *c) {
++    ProviderState *s = provider(c);
++    Session session;
++    uint32_t flags = arg(c, 2);
++    if (!s) {
++        com_ret(c, E_INVALIDARG);
++        return;
++    }
++    if (!next_session_epoch) {
++        com_ret(c, E_FAIL);
++        return;
++    }
++    if (!arg(c, 1)) {
++        com_ret(c, no_connection);
++        return;
++    }
++    if (!guest_session(arg(c, 1), session) || (flags != 1 && flags != 2) || s->joined) {
++        com_ret(c, E_INVALIDARG);
++        return;
++    }
++    Bytes out;
++    uint32_t hr = rpc(*s, flags == 2 ? Create : Join, session_wire(session), out);
++    if (!hr) {
++        Reader r{out};
++        Session next = read_session(r);
++        uint32_t count = r.u32();
++        std::map<uint32_t, Player> roster;
++        if (count > 16)
++            r.valid = false;
++        for (uint32_t i = 0; i < count && r.valid; ++i) {
++            Player p = read_player(r);
++            roster[p.id] = p;
++        }
++        if (!r.done())
++            hr = E_FAIL;
++        else {
++            s->session = std::move(next);
++            s->players = std::move(roster);
++            s->joined = true;
++            s->epoch = next_session_epoch++;
++            s->host = flags == 2;
++            fprintf(stderr, "[network] %s room %s (%u players)\n",
++                    flags == 2 ? "Created" : "Joined", s->session.name.c_str(), count);
++        }
++    }
++    com_ret(c, hr);
++}
++void dp_create_player(X86 *c) {
++    ProviderState *s = provider(c);
++    Player p;
++    uint32_t outptr = arg(c, 1), n = arg(c, 5);
++    if (!s || !outptr || !gm_valid(outptr, 4) || !guest_name(arg(c, 2), p) || n > 65536 ||
++        (n && (!arg(c, 4) || !gm_valid(arg(c, 4), n))) || (arg(c, 6) & ~0x300u)) {
++        com_ret(c, E_INVALIDARG);
++        return;
++    }
++    wr32(outptr, 0);
++    if (!s->joined) {
++        com_ret(c, no_connection);
++        return;
++    }
++    if (s->local_player) {
++        com_ret(c, 0x8877003c);
++        return;
++    }
++    p.id = 0xffffffff;
++    p.flags = arg(c, 6);
++    if (n)
++        p.data.assign(gm_ptr(arg(c, 4)), gm_ptr(arg(c, 4)) + n);
++    Bytes out;
++    uint32_t hr = rpc(*s, PlayerCreate, player_wire(p), out);
++    if (!hr) {
++        Reader r{out};
++        uint32_t count = r.u32();
++        Player next = read_player(r);
++        if (!r.done())
++            hr = E_FAIL;
++        else {
++            s->local_player = next.id;
++            next.flags |= 8;
++            s->players[next.id] = next;
++            patch(s->session.desc, 44, count);
++            s->event = arg(c, 3);
++            transport.notify(s->socket, notify_event, s->event);
++            wr32(outptr, next.id);
++            fprintf(stderr, "[network] Local player %u created; roster %u\n", next.id, count);
++        }
++    }
++    com_ret(c, hr);
++}
++void dp_enum_players(X86 *c) {
++    ProviderState *s = provider(c);
++    uint32_t cb = arg(c, 2), flags = arg(c, 4);
++    if (!s || !cb || (flags & ~0x2398u)) {
++        com_ret(c, E_INVALIDARG);
++        return;
++    }
++    if (!s->joined) {
++        com_ret(c, no_connection);
++        return;
++    }
++    pump(*s);
++    auto snapshot = s->players;
++    uint32_t mem = heap_alloc(1024, true, 16);
++    if (!mem) {
++        com_ret(c, E_OUTOFMEMORY);
++        return;
++    }
++    for (const auto &[id, p] : snapshot) {
++        if ((flags & 8) && id != s->local_player)
++            continue;
++        if ((flags & 16) && id == s->local_player)
++            continue;
++        if ((flags & 0x100) && !(p.flags & 0x100))
++            continue;
++        if ((flags & 0x200) && !(p.flags & 0x200))
++            continue;
++        Message m;
++        m.bytes.resize(16);
++        patch(m.bytes, 0, 16);
++        append_string(m, 8, p.short_name);
++        append_string(m, 12, p.long_name);
++        memcpy(gm_ptr(mem), m.bytes.data(), m.bytes.size());
++        for (uint32_t at : m.pointers)
++            wr32(mem + at, mem + word(m.bytes, at));
++        uint32_t args[] = {id, 1, mem, p.flags, arg(c, 3)};
++        if (!guest_call(c, cb, args, 5))
++            break;
++    }
++    heap_free(mem);
++    com_ret(c, S_OK);
++}
++void dp_get_session(X86 *c) {
++    ProviderState *s = provider(c);
++    uint32_t dst = arg(c, 1), size = arg(c, 2);
++    if (!s || !size || !gm_valid(size, 4)) {
++        com_ret(c, E_INVALIDARG);
++        return;
++    }
++    if (!s->joined) {
++        com_ret(c, no_connection);
++        return;
++    }
++    pump(*s);
++    Message m = session_message(s->session);
++    uint32_t n = uint32_t(m.bytes.size() - 4), cap = rd32(size);
++    wr32(size, n);
++    if (!dst || cap < n) {
++        com_ret(c, buffer_small);
++        return;
++    }
++    if (!gm_valid(dst, n)) {
++        com_ret(c, E_POINTER);
++        return;
++    }
++    memcpy(gm_ptr(dst), m.bytes.data() + 4, n);
++    for (uint32_t at : m.pointers)
++        wr32(dst + at - 4, dst + word(m.bytes, at) - 4);
++    com_ret(c, S_OK);
++}
++void dp_set_session(X86 *c) {
++    ProviderState *s = provider(c);
++    Session next;
++    if (!s || arg(c, 2) || !guest_session(arg(c, 1), next)) {
++        com_ret(c, E_INVALIDARG);
++        return;
++    }
++    if (!s->joined) {
++        com_ret(c, no_connection);
++        return;
++    }
++    Bytes out;
++    uint32_t hr = rpc(*s, SessionSet, session_wire(next), out);
++    if (!hr) {
++        Reader r{out};
++        next = read_session(r);
++        if (!r.done())
++            hr = E_FAIL;
++        else
++            s->session = next;
++    }
++    com_ret(c, hr);
++}
++void dp_send(X86 *c) {
++    ProviderState *s = provider(c);
++    uint32_t from = arg(c, 1), to = arg(c, 2), flags = arg(c, 3), n = arg(c, 5);
++    if (!s || n > 65536 || (n && (!arg(c, 4) || !gm_valid(arg(c, 4), n))) || (flags & ~0x1bu)) {
++        com_ret(c, E_INVALIDARG);
++        return;
++    }
++    if (!s->joined || s->lost) {
++        com_ret(c, session_lost);
++        return;
++    }
++    if (!from || from != s->local_player) {
++        com_ret(c, 0x88770096);
++        return;
++    }
++    if (to && !s->players.count(to)) {
++        pump(*s);
++        if (!s->players.count(to)) {
++            com_ret(c, 0x88770096);
++            return;
++        }
++    }
++    // Send is ordered but asynchronous at the relay: no round trip per tick.
++    Bytes b;
++    put(b, wire_magic);
++    put(b, 1);
++    put(b, Send);
++    put(b, 0);
++    put(b, 0);
++    put(b, ++s->tx_sequence);
++    put(b, from);
++    put(b, to);
++    put(b, flags);
++    if (n)
++        b.insert(b.end(), gm_ptr(arg(c, 4)), gm_ptr(arg(c, 4)) + n);
++    int result = s->socket ? transport.send(s->socket, b.data(), uint32_t(b.size())) : -1;
++    if (result) {
++        lost(*s);
++        close_transport(*s);
++    }
++    com_ret(c, result ? session_lost : S_OK);
++}
++void dp_receive(X86 *c) {
++    ProviderState *s = provider(c);
++    uint32_t fromptr = arg(c, 1), toptr = arg(c, 2), flags = arg(c, 3), dst = arg(c, 4),
++             size = arg(c, 5);
++    if (!s || !fromptr || !toptr || !size || !gm_valid(fromptr, 4) || !gm_valid(toptr, 4) ||
++        !gm_valid(size, 4) || (flags & ~15u)) {
++        com_ret(c, E_INVALIDARG);
++        return;
++    }
++    pump(*s);
++    auto i = std::find_if(s->messages.begin(), s->messages.end(), [&](const Message &m) {
++        return (!(flags & 4) || m.from == rd32(fromptr)) &&
++               (!(flags & 2) || (m.to ? m.to : s->local_player) == rd32(toptr));
++    });
++    if (i == s->messages.end()) {
++        com_ret(c, s->lost ? session_lost : no_messages);
++        return;
++    }
++    uint32_t cap = rd32(size), n = uint32_t(i->bytes.size());
++    wr32(size, n);
++    if (!dst || cap < n) {
++        com_ret(c, buffer_small);
++        return;
++    }
++    if (!gm_valid(dst, n)) {
++        com_ret(c, E_POINTER);
++        return;
++    }
++    memcpy(gm_ptr(dst), i->bytes.data(), n);
++    for (uint32_t at : i->pointers)
++        wr32(dst + at, dst + word(i->bytes, at));
++    wr32(fromptr, i->from);
++    wr32(toptr, i->to ? i->to : s->local_player);
++    if (!(flags & 8)) {
++        s->queued_bytes -= n;
++        s->messages.erase(i);
++    }
++    if (!s->messages.empty() && s->event)
++        notify_event(s->event);
++    com_ret(c, S_OK);
++}
++void dp_player_data(X86 *c, bool set) {
++    ProviderState *s = provider(c);
++    uint32_t id = arg(c, 1), flags = arg(c, 4);
++    if (!s || (flags & ~(set ? 3u : 1u))) {
++        com_ret(c, E_INVALIDARG);
++        return;
++    }
++    pump(*s);
++    auto i = s->players.find(id);
++    if (i == s->players.end()) {
++        com_ret(c, 0x88770096);
++        return;
++    }
++    if (set) {
++        uint32_t n = arg(c, 3), src = arg(c, 2);
++        if (n > 65536 || (n && (!src || !gm_valid(src, n)))) {
++            com_ret(c, E_INVALIDARG);
++            return;
++        }
++        Bytes b;
++        if (n)
++            b.assign(gm_ptr(src), gm_ptr(src) + n);
++        if (flags & 1) {
++            i->second.local_data = std::move(b);
++            com_ret(c, S_OK);
++            return;
++        }
++        if (id != s->local_player) {
++            com_ret(c, 0x8877000a);
++            return;
++        }
++        Bytes body;
++        put(body, id);
++        put(body, n);
++        body.insert(body.end(), b.begin(), b.end());
++        Bytes out;
++        uint32_t hr = rpc(*s, DataSet, body, out);
++        if (!hr)
++            s->players[id].data = std::move(b);
++        com_ret(c, hr);
++    } else {
++        uint32_t dst = arg(c, 2), size = arg(c, 3);
++        if (!size || !gm_valid(size, 4)) {
++            com_ret(c, E_POINTER);
++            return;
++        }
++        const Bytes &data = flags & 1 ? i->second.local_data : i->second.data;
++        uint32_t cap = rd32(size), n = uint32_t(data.size());
++        wr32(size, n);
++        if (cap < n || (!dst && n)) {
++            com_ret(c, buffer_small);
++            return;
++        }
++        if (n && !gm_valid(dst, n)) {
++            com_ret(c, E_POINTER);
++            return;
++        }
++        if (n)
++            memcpy(gm_ptr(dst), data.data(), n);
++        com_ret(c, S_OK);
++    }
++}
++void dp_get_player_data(X86 *c) {
++    dp_player_data(c, false);
++}
++void dp_set_player_data(X86 *c) {
++    dp_player_data(c, true);
++}
++void dp_destroy_player(X86 *c) {
++    ProviderState *s = provider(c);
++    if (!s || !arg(c, 1) || arg(c, 1) != s->local_player) {
++        com_ret(c, 0x88770096);
++        return;
++    }
++    Bytes b, out;
++    put(b, arg(c, 1));
++    uint32_t hr = rpc(*s, PlayerDestroy, b, out);
++    if (!hr) {
++        s->players.erase(s->local_player);
++        s->local_player = 0;
++        transport.notify(s->socket, nullptr, 0);
++        s->event = 0;
++    }
++    com_ret(c, hr);
++}
++void dp_message_count(X86 *c) {
++    ProviderState *s = provider(c);
++    uint32_t out = arg(c, 2);
++    if (!s || !out || !gm_valid(out, 4)) {
++        com_ret(c, E_POINTER);
++        return;
++    }
++    pump(*s);
++    wr32(out, uint32_t(s->messages.size()));
++    com_ret(c, S_OK);
++}
++void dp_get_player_flags(X86 *c) {
++    ProviderState *s = provider(c);
++    uint32_t out = arg(c, 2);
++    if (!s || !out || !gm_valid(out, 4)) {
++        com_ret(c, E_POINTER);
++        return;
++    }
++    pump(*s);
++    auto i = s->players.find(arg(c, 1));
++    if (i == s->players.end()) {
++        com_ret(c, 0x88770096);
++        return;
++    }
++    wr32(out, i->second.flags);
++    com_ret(c, S_OK);
++}
++
++void dp_get_player_name(X86 *c) {
++    ProviderState *s = provider(c);
++    uint32_t dst = arg(c, 2), size = arg(c, 3);
++    if (!s || !size || !gm_valid(size, 4)) {
++        com_ret(c, E_POINTER);
++        return;
++    }
++    pump(*s);
++    auto i = s->players.find(arg(c, 1));
++    if (i == s->players.end()) {
++        com_ret(c, 0x88770096);
++        return;
++    }
++    Message m;
++    m.bytes.resize(16);
++    patch(m.bytes, 0, 16);
++    append_string(m, 8, i->second.short_name);
++    append_string(m, 12, i->second.long_name);
++    uint32_t cap = rd32(size), n = uint32_t(m.bytes.size());
++    wr32(size, n);
++    if (!dst || cap < n) {
++        com_ret(c, buffer_small);
++        return;
++    }
++    if (!gm_valid(dst, n)) {
++        com_ret(c, E_POINTER);
++        return;
++    }
++    memcpy(gm_ptr(dst), m.bytes.data(), n);
++    for (uint32_t at : m.pointers)
++        wr32(dst + at, dst + word(m.bytes, at));
++    com_ret(c, S_OK);
++}
++void dp_set_player_name(X86 *c) {
++    ProviderState *s = provider(c);
++    Player p;
++    uint32_t id = arg(c, 1), flags = arg(c, 3);
++    if (!s || (flags != 0 && flags != 2) || !guest_name(arg(c, 2), p)) {
++        com_ret(c, E_INVALIDARG);
++        return;
++    }
++    if (id != s->local_player) {
++        com_ret(c, 0x88770096);
++        return;
++    }
++    Bytes b, out;
++    put(b, id);
++    string_put(b, p.short_name);
++    string_put(b, p.long_name);
++    uint32_t hr = rpc(*s, NameSet, b, out);
++    if (!hr) {
++        s->players[id].short_name = p.short_name;
++        s->players[id].long_name = p.long_name;
++    }
++    com_ret(c, hr);
++}
++void dp_send_ex(X86 *c) {
++    ProviderState *s = provider(c);
++    uint32_t from = arg(c, 1), to = arg(c, 2), flags = arg(c, 3), src = arg(c, 4), n = arg(c, 5);
++    uint32_t priority = arg(c, 6), timeout = arg(c, 7), context = arg(c, 8), idptr = arg(c, 9);
++    if (!s || n > 65536 || (n && (!src || !gm_valid(src, n))) || (flags & ~0x61bu) ||
++        (idptr && !gm_valid(idptr, 4))) {
++        com_ret(c, E_INVALIDARG);
++        return;
++    }
++    if (!s->joined || s->lost) {
++        com_ret(c, session_lost);
++        return;
++    }
++    if (!from || from != s->local_player) {
++        com_ret(c, 0x88770096);
++        return;
++    }
++    pump(*s);
++    if (to && !s->players.count(to)) {
++        com_ret(c, 0x88770096);
++        return;
++    }
++    uint32_t sequence = ++s->tx_sequence;
++    if ((flags & 0x200) && !(flags & 0x400)) {
++        Message completion;
++        completion.bytes.resize(40);
++        uint32_t words[] = {0x10d, from, to, flags, priority, timeout, context, sequence, 0, 0};
++        for (size_t i = 0; i < std::size(words); ++i)
++            patch(completion.bytes, i * 4, words[i]);
++        s->completions.emplace(sequence, std::move(completion));
++        if (s->completions.size() > queue_message_limit) {
++            lost(*s);
++            close_transport(*s);
++            com_ret(c, session_lost);
++            return;
++        }
++    }
++    Bytes b;
++    put(b, wire_magic);
++    put(b, 1);
++    put(b, Send);
++    put(b, 0);
++    put(b, 0);
++    put(b, sequence);
++    put(b, from);
++    put(b, to);
++    put(b, flags & 0x1b);
++    if (n)
++        b.insert(b.end(), gm_ptr(src), gm_ptr(src) + n);
++    int result = s->socket ? transport.send(s->socket, b.data(), uint32_t(b.size())) : -1;
++    if (result) {
++        lost(*s);
++        close_transport(*s);
++    }
++    if (idptr)
++        wr32(idptr, result ? 0 : sequence);
++    com_ret(c, result ? session_lost : (flags & 0x200) ? 0x8000000a : S_OK);
++}
++
++void dp_unavailable(X86 *c) {
++    com_ret(c, 0x887700aau);
++}
++
++// The callback receives transient guest allocations. Copying a provider's
++// opaque connection token is allowed; retaining callback pointers is not.
++void dp_enum_connections(X86 *c) {
++    const uint32_t callback = arg(c, 2), context = arg(c, 3), flags = arg(c, 4);
++    if (!com_this_arg(c, IF_DIRECTPLAY4A) || !callback || (flags & ~3u)) {
++        com_ret(c, E_INVALIDARG);
++        return;
++    }
++    if (flags && !(flags & 1u)) {
++        com_ret(c, 0);
++        return;
++    }
++    const uint32_t a = heap_alloc(128, true, 16);
++    if (!a) {
++        com_ret(c, E_OUTOFMEMORY);
++        return;
++    }
++    memcpy(gm_ptr(a), tcpip_provider, 16);
++    memcpy(gm_ptr(a + 16), tcpip_provider, 16);
++    wr32(a + 32, 16); // DPNAME size
++    wr32(a + 40, a + 48);
++    gm_put_str(a + 48, "Browser multiplayer", 80);
++    const uint32_t args[] = {a, a + 16, 16, a + 32, 1, context};
++    guest_call(c, callback, args, 6);
++    heap_free(a);
++    com_ret(c, 0);
++}
++void dp_initialize_connection(X86 *c) {
++    const uint32_t token = arg(c, 1);
++    if (!token || !gm_valid(token, 16) || arg(c, 2) || memcmp(gm_ptr(token), tcpip_provider, 16)) {
++        com_ret(c, E_INVALIDARG);
++        return;
++    }
++    ComObj *o = com_this_arg(c, IF_DIRECTPLAY4A);
++    if (!o) {
++        com_ret(c, E_INVALIDARG);
++        return;
++    }
++    auto &provider = providers[o->id];
++    if (provider.initialized) {
++        com_ret(c, 0x88770005u);
++        return;
++    }
++    // Provider selection is distinct from opening a network session. Open
++    // continues to report no connection until the relay handshake succeeds.
++    provider.initialized = true;
++    com_ret(c, 0);
++}
++void dp_get_caps(X86 *c) {
++    const uint32_t caps = arg(c, 1);
++    ComObj *o = com_this_arg(c, IF_DIRECTPLAY4A);
++    if (!o || !caps || !gm_valid(caps, 40) || rd32(caps) != 40 || (arg(c, 2) & ~1u)) {
++        com_ret(c, E_INVALIDARG);
++        return;
++    }
++    if (!providers[o->id].initialized) {
++        com_ret(c, dp_uninitialized);
++        return;
++    }
++    gm_zero(caps, 40);
++    wr32(caps, 40);
++    wr32(caps + 4, 0x40); // DPCAPS_GUARANTEEDSUPPORTED: reliable ordered relay
++    wr32(caps + 8, 65536);
++    wr32(caps + 16, 16);
++    wr32(caps + 28, 1); // one local sovereign per browser instance
++    wr32(caps + 36, 10000);
++    com_ret(c, 0);
++}
++ComObj *dp_create() {
++    return com_new(K_DIRECTPLAY);
++}
++ComObj *lobby_create() {
++    return com_new(K_DIRECTPLAYLOBBY);
++}
++void lobby_not_lobbied(X86 *c) {
++    com_ret(c, 0x8877042eu);
++}
++
++// An opaque browser-provider token, with Win32's two-call size negotiation.
++// The application passes this back to InitializeConnection without decoding
++// it. Raw network addresses aren't used by the browser transport.
++void lobby_compound_address(X86 *c) {
++    const uint32_t elements = arg(c, 1), count = arg(c, 2), out = arg(c, 3), size = arg(c, 4);
++    if (!com_this_arg(c, IF_DIRECTPLAYLOBBY3A) || !elements || !count || count > 16 ||
++        !gm_valid(elements, count * 24)) {
++        com_ret(c, E_INVALIDARG);
++        return;
++    }
++    if (!size || !gm_valid(size, 4)) {
++        com_ret(c, E_POINTER);
++        return;
++    }
++    bool found = false;
++    for (uint32_t i = 0; i < count; ++i) {
++        const uint32_t e = elements + i * 24, bytes = rd32(e + 16), data = rd32(e + 20);
++        if (bytes > 1024 || (bytes && (!data || !gm_valid(data, bytes)))) {
++            com_ret(c, E_INVALIDARG);
++            return;
++        }
++        if (!memcmp(gm_ptr(e), address_provider, 16)) {
++            if (found || bytes != 16 || memcmp(gm_ptr(data), tcpip_provider, 16)) {
++                com_ret(c, E_INVALIDARG);
++                return;
++            }
++            found = true;
++        }
++    }
++    if (!found) {
++        com_ret(c, E_INVALIDARG);
++        return;
++    }
++    const uint32_t capacity = rd32(size);
++    wr32(size, 16);
++    if (!out || capacity < 16) {
++        com_ret(c, 0x8877001eu);
++        return;
++    }
++    if (!gm_valid(out, 16)) {
++        com_ret(c, E_POINTER);
++        return;
++    }
++    memcpy(gm_ptr(out), tcpip_provider, 16);
++    com_ret(c, 0);
++}
++const ComMethod lobby_methods[] = {
++    {"QueryInterface", 3, com_QueryInterface},
++    {"AddRef", 1, com_AddRef},
++    {"Release", 1, com_Release},
++    {"Connect", 4, dp_unavailable},
++    {"CreateAddress", 7, dp_unavailable},
++    {"EnumAddress", 5, dp_unavailable},
++    {"EnumAddressTypes", 5, dp_unavailable},
++    {"EnumLocalApplications", 4, dp_unavailable},
++    {"GetConnectionSettings", 4, lobby_not_lobbied},
++    {"ReceiveLobbyMessage", 6, dp_unavailable},
++    {"RunApplication", 5, dp_unavailable},
++    {"SendLobbyMessage", 5, dp_unavailable},
++    {"SetConnectionSettings", 4, dp_unavailable},
++    {"SetLobbyMessageEvent", 4, dp_unavailable},
++    {"CreateCompoundAddress", 5, lobby_compound_address},
++    {"ConnectEx", 5, dp_unavailable},
++    {"RegisterApplication", 3, dp_unavailable},
++    {"UnregisterApplication", 3, dp_unavailable},
++    {"WaitForConnectionSettings", 2, lobby_not_lobbied},
++};
++const ComMethod methods[] = {
++    {"QueryInterface", 3, com_QueryInterface},
++    {"AddRef", 1, com_AddRef},
++    {"Release", 1, com_Release},
++    {"AddPlayerToGroup", 3, dp_unavailable},
++    {"Close", 1, dp_close},
++    {"CreateGroup", 6, dp_unavailable},
++    {"CreatePlayer", 7, dp_create_player},
++    {"DeletePlayerFromGroup", 3, dp_unavailable},
++    {"DestroyGroup", 2, dp_unavailable},
++    {"DestroyPlayer", 2, dp_destroy_player},
++    {"EnumGroupPlayers", 6, dp_unavailable},
++    {"EnumGroups", 5, dp_unavailable},
++    {"EnumPlayers", 5, dp_enum_players},
++    {"EnumSessions", 6, dp_enum_sessions},
++    {"GetCaps", 3, dp_get_caps},
++    {"GetGroupData", 5, dp_unavailable},
++    {"GetGroupName", 4, dp_unavailable},
++    {"GetMessageCount", 3, dp_message_count},
++    {"GetPlayerAddress", 4, dp_unavailable},
++    {"GetPlayerCaps", 4, dp_unavailable},
++    {"GetPlayerData", 5, dp_get_player_data},
++    {"GetPlayerName", 4, dp_get_player_name},
++    {"GetSessionDesc", 3, dp_get_session},
++    {"Initialize", 2, dp_unavailable},
++    {"Open", 3, dp_open},
++    {"Receive", 6, dp_receive},
++    {"Send", 6, dp_send},
++    {"SetGroupData", 5, dp_unavailable},
++    {"SetGroupName", 4, dp_unavailable},
++    {"SetPlayerData", 5, dp_set_player_data},
++    {"SetPlayerName", 4, dp_set_player_name},
++    {"SetSessionDesc", 3, dp_set_session},
++    {"AddGroupToGroup", 3, dp_unavailable},
++    {"CreateGroupInGroup", 7, dp_unavailable},
++    {"DeleteGroupFromGroup", 3, dp_unavailable},
++    {"EnumConnections", 5, dp_enum_connections},
++    {"EnumGroupsInGroup", 6, dp_unavailable},
++    {"GetGroupConnectionSettings", 5, dp_unavailable},
++    {"InitializeConnection", 3, dp_initialize_connection},
++    {"SecureOpen", 5, dp_unavailable},
++    {"SendChatMessage", 5, dp_unavailable},
++    {"SetGroupConnectionSettings", 4, dp_unavailable},
++    {"StartSession", 3, dp_unavailable},
++    {"GetGroupFlags", 3, dp_unavailable},
++    {"GetGroupParent", 3, dp_unavailable},
++    {"GetPlayerAccount", 5, dp_unavailable},
++    {"GetPlayerFlags", 3, dp_get_player_flags},
++    {"GetGroupOwner", 3, dp_unavailable},
++    {"SetGroupOwner", 3, dp_unavailable},
++    {"SendEx", 10, dp_send_ex},
++    {"GetMessageQueue", 6, dp_unavailable},
++    {"CancelMessage", 3, dp_unavailable},
++    {"CancelPriority", 4, dp_unavailable},
++};
++static_assert(std::size(methods) == 53, "IDirectPlay4A slot count");
++} // namespace
++
++extern "C" uint64_t recomp_network_session_epoch(void) {
++    uint64_t epoch = 0;
++    for (const auto &[id, s] : providers)
++        if (s.joined && !s.lost) {
++            if (epoch)
++                return 0;
++            epoch = s.epoch;
++        }
++    return epoch;
++}
++extern "C" int recomp_network_reject_session(uint64_t epoch) {
++    if (!epoch)
++        return 0;
++    for (auto &[id, s] : providers) {
++        if (!s.joined || s.epoch != epoch)
++            continue;
++        if (s.rejected)
++            return 1;
++        // A relay LostEvent marks the session lost without closing its socket.
++        // Rejection still owns transport/queue cleanup in that state. Preserve
++        // an unread system loss, but never recreate one Receive already took.
++        const bool unread_loss =
++            s.lost && std::any_of(s.messages.begin(), s.messages.end(), [](const Message &m) {
++                return !m.from && !m.to && m.bytes.size() == 4 && word(m.bytes, 0) == 0x31;
++            });
++        s.rejected = true;
++        close_transport(s);
++        s.messages.clear();
++        s.completions.clear();
++        s.replies.clear();
++        s.queued_bytes = 0;
++        if (unread_loss) {
++            Message m;
++            put(m.bytes, 0x31);
++            queue(s, std::move(m));
++        } else
++            lost(s);
++        return 1;
++    }
++    return 0;
++}
++namespace {
++ProviderState *barrier_provider(uint64_t epoch) {
++    if (!sched_holds_baton() || !epoch || recomp_network_session_epoch() != epoch)
++        return nullptr;
++    for (auto &[id, s] : providers)
++        if (s.epoch == epoch && s.joined && !s.lost && !s.rejected && s.socket && s.local_player &&
++            s.players.count(s.local_player))
++            return &s;
++    return nullptr;
++}
++bool barrier_descriptor(const recomp_network_barrier_v1 &state, uint32_t serial, const void *data,
++                        uint32_t size) {
++    return state.serial == serial && state.descriptor_bytes == size &&
++           !memcmp(state.descriptor, data, size);
++}
++} // namespace
++extern "C" int recomp_network_session_info(uint64_t epoch, recomp_network_session_v1 *out) {
++    if (!out)
++        return 0;
++    *out = {};
++    if (!sched_holds_baton() || !epoch || recomp_network_session_epoch() != epoch)
++        return 0;
++    ProviderState *s = barrier_provider(epoch);
++    if (!s)
++        return 0;
++    pump(*s);
++    if (s->lost || s->rejected || !s->joined || !s->socket ||
++        recomp_network_session_epoch() != epoch || s->players.empty() || s->players.size() > 4 ||
++        !s->players.count(s->local_player))
++        return 0;
++    recomp_network_session_v1 next{};
++    next.host = s->host ? 1 : 0;
++    next.local_player = s->local_player;
++    for (const auto &[id, player] : s->players)
++        next.players[next.player_count++] = id;
++    *out = next;
++    return 1;
++}
++extern "C" uint32_t recomp_network_barrier_enable(uint64_t epoch) {
++    ProviderState *s = barrier_provider(epoch);
++    if (!s)
++        return session_lost;
++    if (s->barrier_enabled)
++        return S_OK;
++    if (s->barrier_negotiating)
++        return E_FAIL;
++    Bytes body, reply;
++    put(body, 0);
++    string_put(body, "checkpoint-transition-v1");
++    // The final participant's Enable reply can be followed immediately by
++    // Prepared in the same pump batch, before this RPC has returned.
++    s->barrier_negotiating = true;
++    uint32_t hr = rpc(*s, Barrier, body, reply);
++    s->barrier_negotiating = false;
++    if (hr || s->lost || s->epoch != epoch) {
++        clear_barrier(*s);
++        return hr ? hr : session_lost;
++    }
++    if (reply.size() != 4 || word(reply, 0) != 1) {
++        lost(*s);
++        close_transport(*s);
++        return session_lost;
++    }
++    s->barrier_enabled = true;
++    return S_OK;
++}
++extern "C" int recomp_network_barrier_snapshot(uint64_t epoch, recomp_network_barrier_v1 *out) {
++    if (!out)
++        return 0;
++    *out = {};
++    ProviderState *s = barrier_provider(epoch);
++    if (!s || !s->barrier_enabled)
++        return 0;
++    pump(*s);
++    if (s->lost || !s->barrier_enabled || !s->barrier.stage || s->epoch != epoch)
++        return 0;
++    *out = s->barrier;
++    return 1;
++}
++extern "C" uint32_t recomp_network_barrier_action(uint64_t epoch, uint32_t action, uint32_t serial,
++                                                  const void *data, uint32_t size) {
++    if (!serial || action < 1 || action > 4 || !data || !size || size > 1024 ||
++        memchr(data, 0, size))
++        return E_INVALIDARG;
++    ProviderState *s = barrier_provider(epoch);
++    if (!s || !s->barrier_enabled)
++        return session_lost;
++    pump(*s);
++    if (s->lost || !s->socket)
++        return session_lost;
++    const auto previous = s->barrier;
++    if (action == 1) {
++        if (!s->host || s->players.size() < 2 || s->players.size() > 4 || previous.stage == 1 ||
++            previous.stage == 2 || previous.serial == UINT32_MAX || serial != previous.serial + 1 ||
++            std::any_of(s->checkpoint_lanes.begin(), s->checkpoint_lanes.end(),
++                        [](const auto &lane) { return lane.pending; }))
++            return E_INVALIDARG;
++    } else {
++        if (!barrier_descriptor(previous, serial, data, size))
++            return E_INVALIDARG;
++        if (action == 2) {
++            if (s->barrier_ready_sent && previous.stage >= 1 && previous.stage <= 3)
++                return S_OK;
++            if (previous.stage != 1 || (!s->host && !checkpoint_finished(*s)))
++                return E_INVALIDARG;
++            s->barrier_ready_sent = true;
++        } else if (action == 3) {
++            if (s->barrier_loaded_sent && (previous.stage == 2 || previous.stage == 3))
++                return S_OK;
++            if (previous.stage != 2)
++                return E_INVALIDARG;
++            s->barrier_loaded_sent = true;
++        } else if (previous.stage != 1 && previous.stage != 2)
++            return E_INVALIDARG;
++    }
++    Bytes body, reply;
++    put(body, action);
++    put(body, serial);
++    string_put(body, std::string(static_cast<const char *>(data), size));
++    const uint32_t hr = rpc(*s, Barrier, body, reply);
++    if (hr) {
++        // A failed command cannot coexist with newly delivered permission.
++        // Otherwise the caller could recover its old world after another peer
++        // has received permission to leave it.
++        if (s->barrier.serial == serial && (s->barrier.stage == 2 || s->barrier.stage == 3) &&
++            s->barrier.stage != previous.stage) {
++            lost(*s);
++            close_transport(*s);
++            return session_lost;
++        }
++        if (s->barrier.stage == previous.stage && s->barrier.serial == previous.serial) {
++            if (action == 2)
++                s->barrier_ready_sent = false;
++            if (action == 3)
++                s->barrier_loaded_sent = false;
++        }
++        return hr;
++    }
++    if (s->lost || s->epoch != epoch)
++        return session_lost;
++    // A partner may cancel before the host consumes its successful Begin
++    // reply. Preserve that valid pre-commit cancellation and the source room.
++    if (!reply.empty() || (action == 1 && ((s->barrier.stage != 1 && s->barrier.stage != 4) ||
++                                           !barrier_descriptor(s->barrier, serial, data, size)))) {
++        lost(*s);
++        close_transport(*s);
++        return session_lost;
++    }
++    return S_OK;
++}
++// Checkpoint negotiation cannot implicitly open or reconnect a transport.
++extern "C" uint32_t recomp_network_checkpoint_enable(uint64_t epoch) {
++    ProviderState *s = barrier_provider(epoch);
++    if (!s || !s->barrier_enabled)
++        return session_lost;
++    if (s->checkpoint_enabled)
++        return S_OK;
++    if (s->checkpoint_negotiating)
++        return E_FAIL;
++    pump(*s);
++    if (s->lost || !s->socket)
++        return session_lost;
++    if (s->barrier.stage == 1 || s->barrier.stage == 2)
++        return E_INVALIDARG;
++    Bytes body, reply;
++    put(body, 6);
++    put(body, 0);
++    string_put(body, "checkpoint-delivery-v1");
++    s->checkpoint_negotiating = true;
++    const uint32_t hr = rpc(*s, Checkpoint, body, reply);
++    s->checkpoint_negotiating = false;
++    if (s->lost || !s->socket || s->epoch != epoch)
++        return session_lost;
++    if (hr)
++        return hr;
++    if (reply.size() != 4 || word(reply, 0) != 1) {
++        lost(*s);
++        close_transport(*s);
++        return session_lost;
++    }
++    s->checkpoint_enabled = true;
++    return S_OK;
++}
++extern "C" uint32_t recomp_network_checkpoint_action(uint64_t epoch, uint32_t action,
++                                                     uint32_t serial, uint32_t peer, uint32_t value,
++                                                     const void *data, uint32_t size) {
++    if (action > 5 || !serial || (size && !data))
++        return E_INVALIDARG;
++    ProviderState *s = barrier_provider(epoch);
++    if (!s || !s->checkpoint_enabled)
++        return session_lost;
++    pump(*s);
++    if (s->lost || !s->socket)
++        return session_lost;
++    if (s->barrier.stage != 1 || s->barrier.serial != serial || !checkpoint_peer(*s, peer))
++        return E_INVALIDARG;
++    CheckpointLane *lane = checkpoint_lane(*s, peer);
++    Bytes body, reply;
++    put(body, action);
++    put(body, serial);
++    if (action == 0) {
++        if (s->host || lane || s->barrier_ready_sent || value || !size || size > 1024 ||
++            memchr(data, 0, size) || !barrier_descriptor(s->barrier, serial, data, size) ||
++            !(lane = checkpoint_slot(*s)))
++            return E_INVALIDARG;
++        // The game verifies this expected host against its original pause owner.
++        // An Offer may already be in the same pump batch as the Request reply.
++        lane->peer = peer;
++        string_put(body, std::string(static_cast<const char *>(data), size));
++    } else {
++        if (!lane || lane->pending || lane->completed)
++            return E_INVALIDARG;
++        put(body, peer);
++        if (s->host) {
++            if (lane->waiting != UINT32_MAX)
++                return E_INVALIDARG;
++            if (action == 1) {
++                if (size || !value || value > checkpoint_max || lane->total)
++                    return E_INVALIDARG;
++                lane->total = value;
++                lane->waiting = 0;
++            } else if (action == 2) {
++                if (!lane->total || value != lane->next || !size ||
++                    size != std::min(checkpoint_chunk, lane->total - lane->offset))
++                    return E_INVALIDARG;
++                lane->offset += size;
++                lane->next++;
++                lane->waiting = value;
++            } else if (action == 4) {
++                if (size || !lane->total || lane->offset != lane->total || value != lane->next)
++                    return E_INVALIDARG;
++                lane->waiting = value;
++            } else
++                return E_INVALIDARG;
++            lane->waiting_action = action;
++        } else {
++            if (size || lane->waiting == UINT32_MAX || value != lane->waiting ||
++                (action == 5
++                     ? lane->waiting_action != 4
++                     : action != 3 || (lane->waiting_action != 1 && lane->waiting_action != 2)))
++                return E_INVALIDARG;
++            // Clear before RPC: the next Chunk/End can precede the Ack reply.
++            lane->waiting = lane->waiting_action = UINT32_MAX;
++            lane->completed = action == 5;
++        }
++        put(body, value);
++        if (action == 2) {
++            put(body, size);
++            const auto *bytes = static_cast<const uint8_t *>(data);
++            body.insert(body.end(), bytes, bytes + size);
++        }
++    }
++    const uint32_t hr = rpc(*s, Checkpoint, body, reply);
++    // A verified pre-commit Cancel discards all lanes and forbids loading for
++    // every participant. Preserve that source room even when a crossing action
++    // is refused after cancellation; no delivery state can be retried.
++    if (hr && !s->lost && s->socket && s->epoch == epoch && s->barrier.serial == serial &&
++        s->barrier.stage == 4 && reply.empty())
++        return hr;
++    // A failed sent command may have reached the other peer. Do not retry an
++    // uncertain file stream or give the game permission to use that proposal.
++    if (hr || s->lost || !s->socket || s->epoch != epoch || !reply.empty()) {
++        lost(*s);
++        close_transport(*s);
++        return session_lost;
++    }
++    return S_OK;
++}
++extern "C" int recomp_network_checkpoint_poll(uint64_t epoch, recomp_network_checkpoint_v1 *out) {
++    if (!out)
++        return 0;
++    out->action = out->serial = out->from = out->to = out->value = out->bytes = 0;
++    ProviderState *s = barrier_provider(epoch);
++    if (!s || !s->checkpoint_enabled)
++        return 0;
++    pump(*s);
++    if (s->lost || !s->socket || !s->checkpoint_enabled)
++        return 0;
++    // Final acknowledgement can precede Committed in the same pump batch.
++    // Keep that completed notice until the game closes its owned file handles.
++    // Rotate lanes so a fast peer's early Ack cannot starve another member's
++    // pending Request or Ack while the caller processes a bounded tick batch.
++    for (uint32_t n = 0; n < s->checkpoint_lanes.size(); ++n) {
++        const uint32_t index = (s->checkpoint_next + n) % s->checkpoint_lanes.size();
++        auto &lane = s->checkpoint_lanes[index];
++        if (!lane.pending)
++            continue;
++        out->action = lane.notice_action;
++        out->serial = s->barrier.serial;
++        out->from = lane.peer;
++        out->to = s->local_player;
++        out->value = lane.notice_value;
++        out->bytes = uint32_t(lane.payload.size());
++        if (out->bytes)
++            memcpy(out->data, lane.payload.data(), out->bytes);
++        lane.pending = false;
++        s->checkpoint_next = (index + 1) % s->checkpoint_lanes.size();
++        Bytes{}.swap(lane.payload);
++        return 1;
++    }
++    return 0;
++}
++void directplay_register() {
++    com_define(IF_DIRECTPLAY4A, "DPLAYX.dll", "IDirectPlay4A", methods, std::size(methods));
++    com_bind(IF_DIRECTPLAY4A, K_DIRECTPLAY);
++    com_set_destructor(K_DIRECTPLAY, dp_destroy);
++    com_register_iid(IF_DIRECTPLAY4A, directplay4a_iid);
++    com_register_class(directplay_class, "DirectPlay", IF_DIRECTPLAY4A, dp_create);
++    com_define(IF_DIRECTPLAYLOBBY3A, "DPLAYX.dll", "IDirectPlayLobby3A", lobby_methods,
++               std::size(lobby_methods));
++    com_bind(IF_DIRECTPLAYLOBBY3A, K_DIRECTPLAYLOBBY);
++    com_register_iid(IF_DIRECTPLAYLOBBY3A, lobby3a_iid);
++    com_register_class(lobby_class, "DirectPlayLobby", IF_DIRECTPLAYLOBBY3A, lobby_create);
++}
++void directplay_reset() {
++    for (auto &[id, s] : providers)
++        close_transport(s);
++    providers.clear();
++}
++
++bool directplay_set_transport(const DirectPlayTransport *t) {
++    if (!providers.empty())
++        return false;
++    transport = t ? *t : default_transport;
++    return true;
++}
+diff --git a/dx/directplay_transport.h b/dx/directplay_transport.h
+new file mode 100644
+index 0000000..73b1384
+--- /dev/null
++++ b/dx/directplay_transport.h
+@@ -0,0 +1,13 @@
++// Host transport override for DirectPlay's versioned browser relay. Set only
++// with no live DirectPlay objects. The default is platform/os.h WebSockets.
++#pragma once
++#include "../platform/os.h"
++struct DirectPlayTransport {
++    OsWebSocket *(*open)(const char *, const char *);
++    int (*state)(const OsWebSocket *);
++    int (*send)(OsWebSocket *, const void *, uint32_t);
++    int (*receive)(OsWebSocket *, void *, uint32_t, uint32_t *);
++    void (*notify)(OsWebSocket *, void (*)(uintptr_t), uintptr_t);
++    void (*close)(OsWebSocket *);
++};
++bool directplay_set_transport(const DirectPlayTransport *transport);
+diff --git a/platform/read_window.h b/platform/read_window.h
+new file mode 100644
+index 0000000..ee9f3e4
+--- /dev/null
++++ b/platform/read_window.h
+@@ -0,0 +1,37 @@
++#pragma once
++#include <algorithm>
++#include <stdint.h>
++#include <string.h>
++#include <vector>
++
++// A bounded lookahead window for an immutable file. The caller owns the file
++// offset; refill reads never change it. Errors invalidate the previous window.
++class ReadWindow {
++    int64_t start_ = -1;
++    size_t size_ = 0;
++    std::vector<uint8_t> bytes_;
++
++  public:
++    explicit ReadWindow(size_t capacity) : bytes_(capacity) {}
++    size_t capacity() const {
++        return bytes_.size();
++    }
++    template <class Fill> int64_t read(int64_t pos, void *buf, size_t n, Fill fill) {
++        if (!n)
++            return 0;
++        if (pos < 0 || n > capacity())
++            return -1;
++        if (start_ < 0 || pos < start_ || uint64_t(pos - start_) + n > size_) {
++            start_ = pos;
++            int64_t got = fill(bytes_.data(), capacity(), pos);
++            if (got < 0 || uint64_t(got) > capacity()) {
++                start_ = -1;
++                return -1;
++            }
++            size_ = size_t(got);
++        }
++        size_t count = std::min(n, size_ - size_t(pos - start_));
++        memcpy(buf, bytes_.data() + size_t(pos - start_), count);
++        return int64_t(count);
++    }
++};
+diff --git a/runtime/checkpoint_store.h b/runtime/checkpoint_store.h
+new file mode 100644
+index 0000000..6c1be90
+--- /dev/null
++++ b/runtime/checkpoint_store.h
+@@ -0,0 +1,177 @@
++#pragma once
++
++#include "loader.h"
++#include "../platform/os.h"
++#include <array>
++#include <algorithm>
++#include <utility>
++#include <charconv>
++#include <string>
++#include <string_view>
++
++// A single writer owns this store while the simulation is suspended. Write the
++// inactive native save, flush/hash it, then publish one small manifest by rename.
++// Before publication the old manifest and active file remain untouched. Exactly
++// two data slots are retained; neither slot nor the manifest is loaded into RAM.
++// Platform durability after sudden power loss remains the filesystem's contract.
++class CheckpointStore {
++  public:
++    enum class Status { missing, valid, invalid };
++    struct Record {
++        Status status = Status::invalid;
++        int slot = -1;
++        uint64_t size = 0;
++        std::string digest;
++    };
++
++    CheckpointStore(std::string manifest, std::array<std::string, 2> slots, std::string content)
++        : manifest_(std::move(manifest)), slots_(std::move(slots)), content_(std::move(content)) {}
++
++    // A malformed, wrong-content or damaged committed save is never guessed.
++    // Missing and unreadable are distinct, so callers cannot overwrite a save
++    // whose manifest exists but cannot be read.
++    Record read() const {
++        Record out;
++        OsStat stat{};
++        if (os_lstat(manifest_.c_str(), &stat) != 0) {
++            // Opening the parent distinguishes a missing entry from an
++            // inaccessible directory without depending on platform errno.
++            struct Search {
++                std::string name;
++                bool found = false;
++            } search;
++            const size_t slash = manifest_.find_last_of("/\\");
++            if (slash == std::string::npos)
++                return out;
++            search.name = manifest_.substr(slash + 1);
++            const auto visit = [](const char *name, void *user) {
++                auto &s = *static_cast<Search *>(user);
++                if (name == s.name)
++                    s.found = true;
++                return 0;
++            };
++            if (os_listdir(manifest_.substr(0, slash).c_str(), visit, &search) == 0 &&
++                !search.found)
++                out.status = Status::missing;
++            return out;
++        }
++        if (!stat.is_regular || stat.size == 0 || stat.size >= 512 || !valid_content())
++            return out;
++        const int fd = os_fd_open(manifest_.c_str(), OS_O_RDONLY);
++        if (fd < 0)
++            return out;
++        char bytes[512];
++        size_t used = 0;
++        while (used < sizeof bytes) {
++            const int64_t n = os_fd_read(fd, bytes + used, sizeof bytes - used);
++            if (n < 0) {
++                used = sizeof bytes;
++                break;
++            }
++            if (!n)
++                break;
++            used += size_t(n);
++        }
++        const bool closed = os_fd_close(fd) == 0;
++        if (!closed || used != stat.size)
++            return out;
++        std::string_view text(bytes, used);
++        if (text.back() != '\n' || std::count(text.begin(), text.end(), '\n') != 5)
++            return out;
++        const auto line = [&text]() {
++            const size_t end = text.find('\n');
++            if (end == std::string_view::npos)
++                return std::string_view{};
++            const auto result = text.substr(0, end);
++            text.remove_prefix(end + 1);
++            return result;
++        };
++        if (line() != "checkpoint-v1")
++            return out;
++        const auto slot = line(), size = line(), digest = line(), content = line();
++        if ((slot != "0" && slot != "1") || content != content_ || !text.empty() ||
++            digest.size() != 64 || size.empty())
++            return out;
++        for (char ch : digest)
++            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')))
++                return out;
++        uint64_t length = 0;
++        const auto parsed = std::from_chars(size.data(), size.data() + size.size(), length);
++        if (parsed.ec != std::errc{} || parsed.ptr != size.data() + size.size() || !length ||
++            size != std::to_string(length))
++            return out;
++        const int index = slot[0] - '0';
++        if (os_stat(slots_[index].c_str(), &stat) != 0 || !stat.is_regular || stat.size != length ||
++            loader_hash_file(slots_[index].c_str()) != digest)
++            return out;
++        return {Status::valid, index, length, std::string(digest)};
++    }
++
++    // legacy_slot may identify a separately validated pre-manifest save. It is
++    // never overwritten by migration. writer must close its output before
++    // returning. A false return, incomplete output, or failed publication leaves
++    // the current checkpoint intact. The publisher seam permits failure tests;
++    // production always uses the platform rename implementation.
++    template <class Writer>
++    bool commit(Writer writer, int legacy_slot = -1,
++                int (*publish)(const char *, const char *) = os_rename) const {
++        if (!valid_content() || slots_[0].empty() || slots_[1].empty() || slots_[0] == slots_[1] ||
++            legacy_slot < -1 || legacy_slot > 1)
++            return false;
++        const Record previous = read();
++        if (previous.status == Status::invalid)
++            return false;
++        const int active = previous.status == Status::valid ? previous.slot : legacy_slot;
++        const int next = active == 0 ? 1 : 0;
++        OsStat existing{};
++        if (os_lstat(slots_[next].c_str(), &existing) == 0 && !existing.is_regular)
++            return false;
++        if (!writer(next))
++            return false;
++        const int fd = os_fd_open(slots_[next].c_str(), OS_O_RDWR);
++        if (fd < 0)
++            return false;
++        OsStat stat{};
++        const bool flushed =
++            os_fd_stat(fd, &stat) == 0 && stat.is_regular && stat.size && os_fd_fsync(fd) == 0;
++        const bool closed = os_fd_close(fd) == 0;
++        if (!flushed || !closed)
++            return false;
++        const std::string digest = loader_hash_file(slots_[next].c_str());
++        if (digest.size() != 64)
++            return false;
++        const std::string text = "checkpoint-v1\n" + std::to_string(next) + "\n" +
++                                 std::to_string(stat.size) + "\n" + digest + "\n" + content_ + "\n";
++        const std::string temporary = manifest_ + ".tmp";
++        const int output = os_fd_open(temporary.c_str(), OS_O_WRONLY | OS_O_CREAT | OS_O_TRUNC);
++        if (output < 0)
++            return false;
++        size_t done = 0;
++        while (done < text.size()) {
++            const int64_t n = os_fd_write(output, text.data() + done, text.size() - done);
++            if (n <= 0)
++                break;
++            done += size_t(n);
++        }
++        const bool ready = done == text.size() && os_fd_fsync(output) == 0;
++        const bool output_closed = os_fd_close(output) == 0;
++        const bool committed =
++            ready && output_closed && publish(temporary.c_str(), manifest_.c_str()) == 0;
++        if (!committed)
++            os_unlink(temporary.c_str());
++        return committed;
++    }
++
++  private:
++    bool valid_content() const {
++        if (content_.size() > 192)
++            return false;
++        for (unsigned char ch : content_)
++            if (ch < 32 || ch > 126)
++                return false;
++        return true;
++    }
++    std::string manifest_;
++    std::array<std::string, 2> slots_;
++    std::string content_;
++};

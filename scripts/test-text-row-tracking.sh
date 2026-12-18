@@ -24,7 +24,7 @@ for name in game.toml globals.toml; do
   git -C "$game" show "21186b12979414f6eb4a83db47a1283a8d8fbfea:$name" >"$run/$name"
 done
 # Only the runtime, import registrations and focused test driver are needed.
-# Leave the original offline DirectX target independent of private DirectPlay.
+# Keep the benchmark on the same offline DirectX baseline for both builds.
 git -C "$kit" apply --include='runtime/*' --include='dx/com.cpp' --include='dx/com.h' \
   --include='tools/test.py' "$root/patches/recomp-kit-browser.patch"
 for patch in startup-import-copy call-return-cache; do

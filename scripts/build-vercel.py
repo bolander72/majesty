@@ -793,6 +793,7 @@ def build(destination=None):
     runpy.run_path(str(ROOT / 'scripts/lib/root_player_presentation.py'))['install'](ROOT, destination)
     runpy.run_path(str(ROOT / 'scripts/lib/bards_world_scale_release.py'))['install'](ROOT, destination)
     runpy.run_path(str(ROOT / 'scripts/lib/compact_community.py'))['install'](ROOT, destination)
+    runpy.run_path(str(ROOT / 'scripts/lib/visible_names_release.py'))['install'](ROOT, destination)
     print(f"Built {release['release']} for / with the pinned native engine")
 
 
