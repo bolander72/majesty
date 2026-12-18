@@ -6,18 +6,21 @@ game data and the qualified Wayfinder/Lost Trail resources are stored on its
 The asset branch disables automatic Vercel deployments, keeping the large
 payload out of source builds and preview jobs. No Git LFS is used.
 
-The original 569806043-byte ZIP is split into seventeen files of at most32MiB.
+The original 569806043-byte ZIP is split into seventeen files of at most 32 MiB.
 `deploy/automatic-assets.json` pins their Git commit, sizes and SHA256 digests.
-The browser writes each response directly into one OPFS ZIP, verifies each
-part and the complete original archive, then invokes the existing importer.
+The import worker starts at most one request ahead and streams the responses
+in order into one OPFS ZIP. It checks each part and the complete archive
+before import. The same worker prepares and verifies the community files.
 Failed, reordered or truncated downloads abort without importing game data.
 No part or whole archive is buffered in JavaScript memory.
 
 `deploy/hosted-release.json`, `deploy/loading-art.json` and
 `deploy/content-release.json` pin the other resources. Their bytes and engine
-hashes are unchanged. The build downloads the small engine archive and artwork
-from GitHub; fresh browsers download the large game archive and content patches
-directly from GitHub. Vercel continues serving the small built player/frontend.
+hashes are unchanged. The build validates the engine history against
+`deploy/visible-names-release.json`, then downloads the JavaScript and Brotli
+WASM pair pinned in `deploy/loading-and-labels-release.json`. The original
+resource bundle stays in place. Fresh browsers download the large archive
+and patches directly from GitHub. Vercel serves the built player.
 Returning players reuse their installed collections and existing save paths.
 
 When updating assets, create an immutable commit on `codex/assets`, verify the

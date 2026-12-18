@@ -1,5 +1,11 @@
 # Changelog
 
+## Loading and visible unit names (unreleased)
+
+- Move first-install archive and community file verification to the existing import worker. Start the next archive request while checking the current part.
+- Reduce file seeks and unnecessary thread wakeups during loading. Keep the existing save format and direct root launch.
+- Reduce pixel comparisons when drawing unit names. A [short 185-hero run](docs/browser-gameplay-performance.md#loading-and-visible-names) reached 42.4 fresh frames/s, up from 38.6. Menu time was nearly unchanged. Campaign loading still needs a timed test.
+
 ## Visible name performance and engine rebuild (unreleased)
 
 - Restore the missing browser build sources and publish a matched WASM and JavaScript pair for Git deployments. Keep the existing game data, root launch flow and saves.

@@ -794,6 +794,24 @@ def build(destination=None):
     runpy.run_path(str(ROOT / 'scripts/lib/bards_world_scale_release.py'))['install'](ROOT, destination)
     runpy.run_path(str(ROOT / 'scripts/lib/compact_community.py'))['install'](ROOT, destination)
     runpy.run_path(str(ROOT / 'scripts/lib/visible_names_release.py'))['install'](ROOT, destination)
+    worker_html = worker.read_text()
+    # Keep the archive and derived files on the import worker. The worker
+    # only loads the installer modules for a new installation.
+    handler = 'const handlers = {'
+    if worker_html.count(handler) != 1:
+        raise ValueError('Review the launcher worker handlers')
+    worker_html = worker_html.replace(handler, handler + '''
+  async download({ record, folder }) {
+    const { downloadAssets } = await import("./hosting/automatic-assets.mjs");
+    return downloadAssets(record, folder);
+  },
+  async derive({ game, recipe }) {
+    const { collectGameFiles, buildDerivedFiles } = await import("./hosting/derived-assets.mjs");
+    const base = await dirFor(recipe.baseId + "/game", false);
+    const files = await buildDerivedFiles(await collectGameFiles(base), recipe);
+    return handlers.import({ game, kind: "files", files });
+  },''', 1)
+    worker.write_text(worker_html)
     print(f"Built {release['release']} for / with the pinned native engine")
 
 

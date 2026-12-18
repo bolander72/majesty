@@ -1,0 +1,66 @@
+{
+  "format": "majesty-loading-and-labels-v1",
+  "assetCommit": "8da316ea221a7b7605e9eb6a0b377ff4771ca7b9",
+  "previousEngine": "f4f8b9bfe18ca584b9586af56346b00623bcabdfe6c81fff0708527ff02dcfaa",
+  "engine": {
+    "bytes": 91154493,
+    "sha256": "a5d78b0f0f4973f223f83ea571726e3751373fe969fe946cbd2bf6454a62643a"
+  },
+  "payloads": {
+    "MajestyRecomp.js": {
+      "bytes": 472836,
+      "sha256": "a09d9564cf089204a527bf74c8140bad92887416097875ff85014ee8d1f63273"
+    },
+    "MajestyRecomp.wasm.br": {
+      "bytes": 7062893,
+      "sha256": "d13e82bbac7ce96d34d21b02e366093306ab336b548fad216f80fb5d2f1f8d5e"
+    }
+  },
+  "bindings": {
+    "config.json": {
+      "bytes": 2845,
+      "sha256": "91d3594a8d7d896a50d365aaba311e2f5872f64bad9242bab4b3c8c762c5a3df"
+    },
+    "static/games.json": {
+      "bytes": 3695,
+      "sha256": "29e83ba8b3c4937231d2c27b51dedcc44884c6f41d0ccb2e2080f249e98a183f"
+    },
+    "static/index.html": {
+      "bytes": 23505,
+      "sha256": "b94f4b8fd1efb058d00ad63b6f1134c2ae482c9e1611bcf9a66f8ab3aa47dc7c"
+    }
+  },
+  "verification": {
+    "originalResourceBundle": {
+      "bytes": 5109855,
+      "sha256": "4d2b364f7ecc4afaa3255c188fda4ce470eea1733a66e8e90ac88b00fcc6c939"
+    },
+    "symbols": {
+      "bytes": 2194322,
+      "sha256": "c6cbdfbb85d011c48d0e971b721dccb507d472b625338c02218e3d622462e739"
+    },
+    "importCount": 345,
+    "exportCount": 138,
+    "originalImportsAndExportsMatch": true,
+    "heroes": 185,
+    "buildings": 58,
+    "names": true,
+    "healthBars": true,
+    "menuReadyMs": 11780,
+    "scroll": {
+      "elapsedMs": 9760.24499988556,
+      "fresh": 414,
+      "freshPerSecond": 42.416968017181354,
+      "height": 1080,
+      "over50Ms": 5,
+      "p95Ms": 41.88499975204468,
+      "repeats": 758,
+      "uploads": 419,
+      "width": 1920,
+      "worstMs": 58.375
+    },
+    "loadExistingSave": true,
+    "saveReload": null,
+    "newMissionLaunch": null
+  }
+}

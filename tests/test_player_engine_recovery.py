@@ -20,6 +20,8 @@ class BrowserPatchTests(unittest.TestCase):
             builder['checkout'](UPSTREAM, game, builder['GAME'])
             builder['checkout'](UPSTREAM / 'kit', kit, builder['KIT'])
             builder['prepare_kit'](game)
+            subprocess.run(['git', '-C', kit, 'apply', '--check',
+                            ROOT / 'patches/recomp-kit-snapshot-label-bench.patch'], check=True)
             for name in ('builtin_mods_test.c', 'fixtures/builtin/mods/core/cpp/cpp_entry.cpp',
                          'fixtures/builtin/mods/core/c/c_entry.c'):
                 self.assertTrue((kit / 'mods/tests' / name).is_file(), name)

@@ -49,3 +49,25 @@ test('modified original inputs are preserved and refused before any community do
   for (const [path, hash] of Object.entries(COMMUNITY_REPLACEMENTS))
     assert.equal(base.find(row => row.path === path).file.hash, hash);
 });
+
+test('community preparation gives the validated recipe to the import worker under the install lock', async () => {
+  const {ensureAutomaticAssets} = await import('../web/hosting/automatic-assets.mjs');
+  let installed = false, locked = false;
+  await ensureAutomaticAssets(COMMUNITY_STORAGE_ID, {
+    status: async id => ({status: {state: id === 'majesty' || installed ? 'ready' : 'missing'}}),
+    storage: null, fetchFile: async () => Response.json(plan),
+    locks: {request: async (key, options, run) => {
+      assert.equal(key, 'majesty-automatic-game-assets');
+      assert.equal(options.mode, 'exclusive');
+      locked = true;
+      try { return await run(); } finally { locked = false; }
+    }},
+    derive: async (id, recipe) => {
+      assert.ok(locked);
+      assert.equal(id, COMMUNITY_STORAGE_ID);
+      assert.deepEqual(recipe, derivedDescriptor(plan, id));
+      installed = true;
+    },
+  });
+  assert.ok(installed && !locked);
+});

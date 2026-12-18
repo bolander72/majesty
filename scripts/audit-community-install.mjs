@@ -5,50 +5,66 @@ import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {createReadStream} from 'node:fs';
-import {readFile} from 'node:fs/promises';
+import {readFile, stat} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
 const [site, zip] = process.argv.slice(2);
 assert.ok(site && zip, 'Usage: audit-community-install.mjs BUILT_STATIC_DIR ORIGINAL_ZIP');
 const local = path => pathToFileURL(resolve(site, path));
-const {buildDerivedFiles, derivedDescriptor} = await import(local('hosting/derived-assets.mjs'));
+const {derivedDescriptor} = await import(local('hosting/derived-assets.mjs'));
 const {COMMUNITY_STORAGE_ID, COMMUNITY_REPLACEMENTS} = await import(local('content/community-files.mjs'));
-const {Sha256} = await import(local('world/sha256.mjs'));
+const {assetDescriptor} = await import(local('hosting/automatic-assets.mjs'));
 const assets = JSON.parse(await readFile(local('hosting/automatic-assets.json'), 'utf8'));
 const recipe = derivedDescriptor(assets, COMMUNITY_STORAGE_ID);
-const original = assets.games.majesty;
+const original = assetDescriptor(assets, 'majesty');
 
-// Run the streaming implementation on the same data twice, once for the
-// individual parts and once for the entire archive, as the installer does.
+// Stream the original ZIP through the same bounded downloader as the import
+// worker. Validate order and total length without writing a second local copy.
+assert.equal((await stat(zip)).size, original.bytes);
 const start = performance.now();
-const whole = new Sha256();
-let part = new Sha256(), position = 0, index = 0, total = 0;
-for await (const data of createReadStream(zip, {highWaterMark: 65536})) {
-  whole.update(data);
-  total += data.length;
-  for (let at = 0; at < data.length;) {
-    const expected = original.parts[index];
-    assert.ok(expected && expected.bytes > position, 'Unexpected ZIP length');
-    const size = Math.min(data.length - at, expected.bytes - position);
-    part.update(data.subarray(at, at + size));
-    at += size;
-    position += size;
-    if (position === expected.bytes) {
-      assert.equal(part.hex(), expected.sha256, 'ZIP part ' + index);
-      part = new Sha256();
-      index++;
-      position = 0;
-    }
-  }
+let index = 0, total = 0, position = 0, committed = false;
+const folder = {
+  getFileHandle: async () => ({
+    createWritable: async () => ({
+      write: async chunk => { total += chunk.length; },
+      close: async () => { committed = true; },
+      abort: async () => {},
+    }),
+    getFile: async () => ({size: total}),
+  }),
+  removeEntry: async () => {},
+};
+// Run the generated worker handler in this isolated Node process. Only the
+// local range source and the OPFS sink are substituted.
+globalThis.onmessage = null;
+let reply;
+globalThis.postMessage = message => { if (message.id) reply = message; };
+await import(local('worker.js'));
+const network = globalThis.fetch;
+try {
+  globalThis.fetch = async (url, {signal}) => {
+    const expected = original.parts[index++];
+    assert.equal(url, expected.url);
+    const start = position;
+    position += expected.bytes;
+    return new Response(createReadStream(zip, {start, end: position - 1, signal, highWaterMark: 65536}));
+  };
+  await globalThis.onmessage({data: {id: 1, cmd: 'download', record: original, folder}});
+} finally {
+  globalThis.fetch = network;
 }
-assert.equal(total, original.bytes);
+assert.equal(reply.id, 1);
+assert.ifError(reply.error);
+assert.ok(committed);
+assert.equal(reply.result.size, original.bytes);
 assert.equal(index, original.parts.length);
-assert.equal(whole.hex(), original.sha256);
 const archiveMs = Math.round(performance.now() - start);
 
 const options = {maxBuffer: 70 * 1024 * 1024};
-const base = ['MajestyHD - Old.exe', ...Object.keys(COMMUNITY_REPLACEMENTS)].map(path => ({
+// Include a real entry from each other required directory for import planning.
+const base = ['MajestyHD - Old.exe', ...Object.keys(COMMUNITY_REPLACEMENTS),
+  'Quests/VampiricRevenge_Text.xml', 'QuestsMX/mx_Freestyle.mqxml', 'Music/EpicQuest.mp3'].map(path => ({
   path, file: new File([execFileSync('unzip', ['-p', resolve(zip), path], options)], path.split('/').at(-1)),
 }));
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -70,12 +86,51 @@ async function fetchFile(url) {
   bytes += raw.length;
   return new Response(raw);
 }
-const files = await buildDerivedFiles(base, recipe, {fetchFile});
-for (const patch of recipe.patches) {
-  const {file} = files.find(entry => entry.path === patch.path);
-  assert.equal(file.size, patch.bytes, patch.path);
-  assert.equal(file.name, patch.path.split('/').at(-1), patch.path);
-  assert.equal(sha256(Buffer.from(await file.arrayBuffer())), patch.sha256, patch.path);
+// Run the worker's actual import with a read-only source and a write-only
+// destination that checks each output without retaining a second collection.
+const game = JSON.parse(await readFile(local('games.json'), 'utf8')).find(g => g.id === COMMUNITY_STORAGE_ID);
+const written = new Map();
+function directory(path = '') {
+  return {
+    getDirectoryHandle: async name => directory(path + name + '/'),
+    async *entries() {
+      assert.equal(path, 'majesty/game/');
+      for (const entry of base)
+        yield [entry.path, {kind: 'file', getFile: async () => entry.file}];
+    },
+    removeEntry: async name => { assert.equal(path + name, game.id + '/game/.stamp'); },
+    getFileHandle: async (name, {create}) => {
+      assert.ok(path.startsWith(game.id + '/game/'));
+      if (!create) throw new DOMException('Empty destination', 'NotFoundError');
+      const hash = createHash('sha256');
+      let size = 0;
+      return {createSyncAccessHandle: async () => ({
+        truncate: n => assert.equal(n, 0), flush() {},
+        write(chunk, {at}) {
+          assert.equal(at, size);
+          size += chunk.length;
+          hash.update(chunk);
+          return chunk.length;
+        },
+        close: () => written.set((path + name).slice((game.id + '/game/').length),
+          {bytes: size, sha256: hash.digest('hex')}),
+      })};
+    },
+  };
 }
-console.log(JSON.stringify({archiveMs, archiveBytes: total, parts: index, replacements: base.length - 1,
+Object.defineProperty(navigator, 'storage', {configurable: true, value: {getDirectory: async () => directory()}});
+try {
+  globalThis.fetch = fetchFile;
+  await globalThis.onmessage({data: {id: 2, cmd: 'derive', game, recipe}});
+} finally {
+  globalThis.fetch = network;
+  delete navigator.storage;
+}
+assert.equal(reply.id, 2);
+assert.ifError(reply.error);
+assert.equal(reply.result.result, 'done', JSON.stringify(reply.result));
+for (const {path, bytes, sha256} of recipe.patches)
+  assert.deepEqual(written.get(path), {bytes, sha256}, path);
+assert.equal(written.get('.stamp').sha256, sha256(game.sha256 + '\n'));
+console.log(JSON.stringify({archiveMs, archiveBytes: total, parts: index, replacements: Object.keys(COMMUNITY_REPLACEMENTS).length,
   destinations: recipe.patches.length, downloads: hashes.size, patchBytes: bytes}));

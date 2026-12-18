@@ -44,13 +44,26 @@ class VisibleNamesReleaseTests(unittest.TestCase):
             (self.out / name).write_text(before)
             self.release['bindings'][name] = digest(after.encode())
 
+        (self.deploy / 'visible-names-release.json').write_text(json.dumps(self.release))
+        previous = self.new
+        self.new = digest(b'current wasm')['sha256']
+        self.files = {name: b'current ' + value for name, value in self.files.items()}
+        after = self.new + digest(self.files['MajestyRecomp.js'])['sha256']
+        self.release = dict(format='majesty-loading-and-labels-v1', assetCommit='2' * 40,
+                            previousEngine=previous, engine={'sha256': self.new},
+                            bindings={k: digest(after.encode()) for k in self.release['bindings']},
+                            verification=dict(originalResourceBundle=prior['static/majesty/MajestyRecomp.data'],
+                                              loadExistingSave=True, names=True, healthBars=True,
+                                              originalImportsAndExportsMatch=True),
+                            payloads={k: digest(v) for k, v in self.files.items()})
+
     def fetch(self, url, timeout):
-        base = 'https://raw.githubusercontent.com/bolander72/majesty/' + '1' * 40
-        self.assertEqual(url.rsplit('/', 1)[0], base + '/assets/releases/visible-names-v1/static/majesty')
+        base = 'https://raw.githubusercontent.com/bolander72/majesty/' + '2' * 40
+        self.assertEqual(url.rsplit('/', 1)[0], base + '/assets/releases/loading-and-labels-v1/static/majesty')
         return io.BytesIO(self.files[url.rsplit('/', 1)[1]])
 
     def apply(self):
-        (self.deploy / 'visible-names-release.json').write_text(json.dumps(self.release))
+        (self.deploy / 'loading-and-labels-release.json').write_text(json.dumps(self.release))
         with patch('urllib.request.urlopen', self.fetch):
             install(self.root, self.out)
 
@@ -85,7 +98,15 @@ class VisibleNamesReleaseTests(unittest.TestCase):
 
     def test_refuses_unqualified_or_unpinned_engine(self):
         for key, value in [('assetCommit', 'main'), ('previousEngine', '0' * 64),
-                           ('verification', dict(self.release['verification'], saveReload=False))]:
+                           ('verification', dict(self.release['verification'], loadExistingSave=False))]:
             with self.subTest(key=key), patch.dict(self.release, {key: value}):
                 with self.assertRaises(ValueError):
                     self.apply()
+
+    def test_rejects_unqualified_intermediate_release(self):
+        path = self.deploy / 'visible-names-release.json'
+        intermediate = json.loads(path.read_text())
+        intermediate['verification']['saveReload'] = False
+        path.write_text(json.dumps(intermediate))
+        with self.assertRaisesRegex(ValueError, 'Invalid visible-names'):
+            self.apply()

@@ -105,3 +105,75 @@ test('corruption, truncation, reordered parts and a wrong complete digest never 
     assert.equal(state.closed, false); assert.equal(state.aborted, true); assert.equal(state.removed, true);
   }
 });
+
+const chunks = [raw.subarray(0, 4), raw.subarray(4, 9), raw.subarray(9)];
+const three = {...split, parts: chunks.map((bytes, n) =>
+  ({url: github + n, bytes: bytes.length, sha256: digest(bytes)}))};
+
+test('only one part is requested ahead of ordered writes', async () => {
+  const {folder} = storage();
+  let at = 0;
+  const reports = [];
+  const file = await downloadAssets(three, folder, {
+    fetchFile: async (url, {credentials}) => {
+      assert.equal(credentials, 'omit');
+      assert.equal(url, three.parts[at].url);
+      return new Response(chunks[at++]);
+    },
+    progress: (done, total) => reports.push([at, done, total]),
+  });
+  assert.deepEqual(reports, [[2, 4, 14], [3, 9, 14], [3, 14, 14]]);
+  assert.deepEqual(new Uint8Array(await file.arrayBuffer()), raw);
+});
+
+test('failed or cancelled downloads release the next request and the unfinished archive', async () => {
+  for (const failure of ['corrupt', 'cancel', 'next request failed']) {
+    const {state, folder} = storage();
+    const abort = new AbortController();
+    const signals = [];
+    const download = downloadAssets(three, folder, {
+      signal: abort.signal,
+      fetchFile: async (_, {signal}) => {
+        signals.push(signal);
+        if (signals.length === 1)
+          return new Response(failure === 'corrupt' ? new Uint8Array(4) : chunks[0]);
+        if (failure === 'next request failed') throw Error(failure);
+        return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+      },
+      progress: () => { if (failure === 'cancel') abort.abort(); },
+    });
+    await assert.rejects(download, /verification failed|aborted|next request failed/i);
+    assert.equal(signals.length, 2);
+    assert.ok(signals[1].aborted);
+    assert.ok(state.removed && state.aborted && !state.closed);
+  }
+});
+
+test('a first install imports only a completed worker download and always cleans up', async () => {
+  for (const fail of [false, true]) {
+    const {state, folder} = storage();
+    let ready = false;
+    const install = ensureAutomaticAssets('majesty', {
+      status: async () => ({status: {state: ready ? 'ready' : 'missing'}}),
+      locks: {request: (_, options, run) => run()},
+      storage: {getDirectory: async () => ({getDirectoryHandle: async () => folder})},
+      fetchFile: async () => Response.json({format: 'majesty-automatic-assets-v1', games: {majesty: split}}),
+      download: async (plan, target) => {
+        assert.deepEqual(plan, split);
+        assert.equal(target, folder);
+        if (fail) throw Error('worker failed');
+        return new Blob([raw]);
+      },
+      importZip: async (id, file) => {
+        assert.equal(id, 'majesty');
+        assert.equal(file.name, 'Majesty.zip');
+        assert.equal(await file.text(), 'test game data');
+        ready = true;
+      },
+    });
+    if (fail) await assert.rejects(install, /worker failed/);
+    else await install;
+    assert.equal(ready, !fail);
+    assert.ok(state.removed);
+  }
+});

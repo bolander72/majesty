@@ -5,6 +5,73 @@ uncaught guest exits. The earlier Alchemist missing-campaign-functions fix and
 fog fix remain enabled. A generic guest exit code does not identify the cause
 of a later unrelated crash.
 
+## Loading and visible names
+
+One local run per build scrolled through the same Day 11 save at 1920 × 1080
+with 185 heroes, 58 buildings, names and health bars visible. Each sample
+lasted 9.76 seconds. Fresh frames count newly composed game frames only.
+
+| Player | Fresh frames | Fresh frames/s | 95th percentile gap | Gaps over 50 ms | Installed game to menu |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [PR #7](../deploy/visible-names-release.json) | 377 | 38.62 | 41.72 ms | 6 | 11.88 s |
+| [Loading and labels](../deploy/loading-and-labels-release.json) | 414 | 42.42 | 41.88 ms | 5 | 11.78 s |
+
+Throughput rose about 10% in this sample. Long frame gaps remained similar.
+There is no sustained rate estimate. The installed game entered the engine
+at 234 ms, leaving 11.55 seconds inside the engine before the menu appeared.
+The cold download changes below apply only to a fresh install.
+
+### Loading
+
+The existing import worker downloads and hashes the original archive, checks
+stock files and constructs the community edition. One extra part request can
+overlap the current stream. Verification, OPFS writes and import remain
+ordered. The [offline audit](../scripts/audit-community-install.mjs) exercises
+both built worker handlers against the local original ZIP and pinned Git
+objects. With a simulated file system, it verified 569,806,043 bytes across
+17 parts in 3.83 seconds, then checked 56 installed destinations and the
+completion stamp. This excludes internet latency and browser storage costs.
+
+The engine now keeps an offset alongside each 64 KiB read window for immutable
+game files. Cached reads avoid two file system seeks. Sharing the descriptor
+first synchronizes the offset and drops the window. Save and profile writes
+use the existing path. Releasing an uncontended critical section no longer
+wakes sleeping workers. Registration and the waiter check share the scheduler
+mutex.
+
+The existing save opened. During the observed load window, 1,984 browser
+animation callbacks had a maximum gap of 9.34 ms. These callbacks measure
+page responsiveness and can continue while the game itself is busy. The
+original timer watched stderr alone and missed the world-ready message.
+The click-to-play time, a fresh campaign start and a new save/reload cycle
+remain unverified for this build.
+
+For a future guarded run, evaluate `scripts/measure-mission-load.js` just
+before the first mission or save click in a fresh test tab. Read
+`window.majestyMissionSample` after it stops. The probe observes both output
+streams in the bounded game log. It records the first world-ready message
+and two further browser frames. Confirm the playable scene separately. A
+missing marker, hidden tab or timeout invalidates the measurement. The probe
+ships outside the player and never starts a browser.
+
+### Rendering
+
+The host clock can now report a read that ran no game callbacks. This and
+fixed-handle lock calls preserve tracking of changed pixel rows. Actual
+heartbeat callbacks and unknown clocks retain the full comparison. When the
+last lock closes on a CPU snapshot surface, the renderer can update the
+baseline from the changed band without computing per-pixel horizontal bounds.
+Nested locks and texture paths keep their existing behavior.
+
+For an offline comparison, apply
+`patches/recomp-kit-snapshot-label-bench.patch` to a disposable prepared kit
+on each revision. Run the kit's `tools/test.py` with the game directory,
+`--native-test dx_tests --jobs 1` and the configured native preset. The
+benchmark checks pixels after 185 synthetic labels with 12 glyphs apiece,
+one warm-up and six measured runs. Median time for the isolated loop fell
+from 22.24 ms to 0.80 ms. This omits simulation, real font layout and GPU
+presentation. Use the browser figures above for gameplay comparisons.
+
 ## Visible unit names and DirectDraw row tracking
 
 The rebuilt [browser engine](../deploy/visible-names-release.json) kept names

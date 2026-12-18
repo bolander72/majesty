@@ -65,6 +65,10 @@ def prepare_kit(game):
             if name in ('dx/pixel_change_mask.h', 'runtime/x86.h'):
                 checked((kit / name).read_bytes(), record['after'], name)
 
+    # These hunks depend on the qualified CPU snapshot and clock patches.
+    subprocess.run(['git', '-C', kit, 'apply',
+                    ROOT / 'patches/recomp-kit-loading-and-labels.patch'], check=True)
+
     presenter = kit / 'host/present_thread.cpp'
     presenter.write_text(script('prepare-composite-pool-browser-engine')['pooled_presenter'](
         presenter.read_text()))
@@ -85,11 +89,13 @@ def restore_core(game, player):
     # from the qualified .data package and verify both inputs before using offsets.
     proof = json.loads((ROOT / 'deploy/guild-usability-verification.json').read_text())
     release = json.loads((ROOT / 'deploy/visible-names-release.json').read_text())
+    current = json.loads((ROOT / 'deploy/loading-and-labels-release.json').read_text())
     data = checked((player / 'MajestyRecomp.data').read_bytes(),
                    proof['engine']['MajestyRecomp.data']['sha256'], 'MajestyRecomp.data')
     raw = (player / 'MajestyRecomp.js').read_bytes()
     if hashlib.sha256(raw).hexdigest() not in (proof['engine']['MajestyRecomp.js']['sha256'],
-                                              release['payloads']['MajestyRecomp.js']['sha256']):
+                                              release['payloads']['MajestyRecomp.js']['sha256'],
+                                              current['payloads']['MajestyRecomp.js']['sha256']):
         raise ValueError('Unexpected MajestyRecomp.js checksum')
     glue = raw.decode()
     core = game / 'mods/core/community-guilds'
