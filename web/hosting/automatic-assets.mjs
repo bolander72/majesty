@@ -33,14 +33,31 @@ export async function downloadAssets(record, folder, {fetchFile = fetch, signal,
   const handle = await folder.getFileHandle(filename, {create: true});
   const writer = await handle.createWritable();
   let reader;
+  const controller = new AbortController();
+  const cancel = () => controller.abort(signal.reason);
+  signal?.addEventListener('abort', cancel, {once: true});
   try {
+    signal?.throwIfAborted();
     let bytes = 0;
     const hash = new Sha256();
-    // Concatenate sequential response streams directly into one OPFS file.
-    // Neither a full part nor the 570 MB archive is buffered in JS memory.
-    for (const part of record.parts || [record]) {
-      const response = await fetchFile(part.url, {signal, credentials: 'omit'});
+    // Overlap one request's connection and response headers with verification
+    // of the previous part. Only the current body has a reader. Catch a fast
+    // failure here so it cannot reject unobserved while the writer is busy.
+    const parts = record.parts || [record];
+    const request = async part => {
+      try {
+        return {response: await fetchFile(part.url, {signal: controller.signal, credentials: 'omit'})};
+      } catch (error) { return {error}; }
+    };
+    let pending = request(parts[0]);
+    for (let i = 0; i < parts.length; ++i) {
+      const part = parts[i];
+      const result = await pending;
+      signal?.throwIfAborted();
+      if ('error' in result) throw result.error;
+      const {response} = result;
       if (!response.ok || !response.body) throw Error('Game assets could not be downloaded.');
+      if (i + 1 < parts.length) pending = request(parts[i + 1]);
       reader = response.body.getReader();
       let partBytes = 0;
       const partHash = new Sha256();
@@ -59,19 +76,23 @@ export async function downloadAssets(record, folder, {fetchFile = fetch, signal,
     }
     if (bytes !== record.bytes || hash.hex() !== record.sha256)
       throw Error('Game asset verification failed.');
+    signal?.throwIfAborted();
     await writer.close();
     return await handle.getFile();
   } catch (error) {
+    controller.abort();
     await reader?.cancel().catch(() => {});
     await writer.abort().catch(() => {});
     await folder.removeEntry(filename).catch(() => {});
     throw error;
+  } finally {
+    signal?.removeEventListener('abort', cancel);
   }
 }
 
 export async function ensureAutomaticAssets(id, {
   status, importZip, importFiles, signal, progress, storage = navigator.storage, locks = navigator.locks,
-  fetchFile = fetch,
+  fetchFile = fetch, download = downloadAssets, derive,
 }) {
   if ((await status(id))?.status?.state === 'ready') {
     if (id === 'majesty-community-guilds-v1')
@@ -83,14 +104,18 @@ export async function ensureAutomaticAssets(id, {
     const response = await fetchFile(new URL('./automatic-assets.json', import.meta.url), {signal});
     if (!response.ok) throw Error('Automatic content is unavailable.');
     const recipe = derivedDescriptor(await response.json(), id);
-    if (typeof importFiles !== 'function') throw Error('Content preparation is unavailable.');
-    await ensureAutomaticAssets(recipe.baseId, {status, importZip, importFiles, signal, progress, storage, locks, fetchFile});
+    if (!derive && typeof importFiles !== 'function') throw Error('Content preparation is unavailable.');
+    await ensureAutomaticAssets(recipe.baseId, {status, importZip, importFiles, signal, progress, storage, locks, fetchFile, download});
     return locks.request('majesty-automatic-game-assets', {mode: 'exclusive', signal}, async () => {
       if ((await status(id))?.status?.state === 'ready') return;
-      let game = await storage.getDirectory();
-      for (const name of [recipe.baseId, 'game']) game = await game.getDirectoryHandle(name);
-      const files = await buildDerivedFiles(await collectGameFiles(game), recipe, {fetchFile, signal});
-      await importFiles(id, files);
+      if (derive) {
+        await derive(id, recipe);
+      } else {
+        let game = await storage.getDirectory();
+        for (const name of [recipe.baseId, 'game']) game = await game.getDirectoryHandle(name);
+        const files = await buildDerivedFiles(await collectGameFiles(game), recipe, {fetchFile, signal});
+        await importFiles(id, files);
+      }
       if ((await status(id))?.status?.state !== 'ready') throw Error('Content preparation did not finish.');
     });
   }
@@ -101,8 +126,8 @@ export async function ensureAutomaticAssets(id, {
     const record = assetDescriptor(await response.json(), id);
     const root = await storage.getDirectory();
     const folder = await root.getDirectoryHandle('majesty-asset-downloads', {create: true});
-    const blob = await downloadAssets(record, folder, {fetchFile, signal, progress});
     try {
+      const blob = await download(record, folder, {fetchFile, signal, progress});
       signal?.throwIfAborted();
       await importZip(id, new File([blob], 'Majesty.zip', {type: 'application/zip'}));
       if ((await status(id))?.status?.state !== 'ready') throw Error('Game preparation did not finish.');

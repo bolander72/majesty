@@ -20,6 +20,14 @@ class BrowserPatchTests(unittest.TestCase):
             builder['checkout'](UPSTREAM, game, builder['GAME'])
             builder['checkout'](UPSTREAM / 'kit', kit, builder['KIT'])
             builder['prepare_kit'](game)
+            for name in ('loading_overrides.h', 'script_stream.cpp', 'script_stream_tests.cpp',
+                         'script_stream.cmake'):
+                self.assertEqual((game / name).read_bytes(), (ROOT / 'native/performance' / name).read_bytes())
+            self.assertIn('#include "loading_overrides.h"', (game / 'browser_overrides.h').read_text())
+            self.assertIn('include("${RECOMP_GAME_DIR}/script_stream.cmake")',
+                          (game / 'tests/CMakeLists.txt').read_text())
+            subprocess.run(['git', '-C', kit, 'apply', '--check',
+                            ROOT / 'patches/recomp-kit-snapshot-label-bench.patch'], check=True)
             for name in ('builtin_mods_test.c', 'fixtures/builtin/mods/core/cpp/cpp_entry.cpp',
                          'fixtures/builtin/mods/core/c/c_entry.c'):
                 self.assertTrue((kit / 'mods/tests' / name).is_file(), name)

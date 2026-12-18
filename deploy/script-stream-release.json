@@ -1,0 +1,61 @@
+{
+  "format": "majesty-script-stream-v1",
+  "previousEngine": "a5d78b0f0f4973f223f83ea571726e3751373fe969fe946cbd2bf6454a62643a",
+  "engine": {
+    "bytes": 91157843,
+    "sha256": "cb4602429cc4f87cda49956622763349e5f9f543d1fbd522136e512bae1bfde2"
+  },
+  "payloads": {
+    "MajestyRecomp.js": {
+      "bytes": 472836,
+      "sha256": "d000721583e51d0ad5587ec496a0b96426e88a9bdd9e976eb83a9d5886599ec6"
+    },
+    "MajestyRecomp.wasm.br": {
+      "bytes": 7063671,
+      "sha256": "5689324867a413fb2f1cd9979bc0d8c6f2efce3e0842722b74130d457d7b9cad"
+    }
+  },
+  "bindings": {
+    "config.json": {
+      "bytes": 2845,
+      "sha256": "2e41d1cc1a75c4615ae6b6ddcc6db8a4c45a9babf8862892ad94df29ad6c9ac4"
+    },
+    "static/games.json": {
+      "bytes": 3695,
+      "sha256": "d9eb144accdfe3edd89f1753a4887a8b58d9bffb796280cfbbb53184816c494c"
+    },
+    "static/index.html": {
+      "bytes": 23505,
+      "sha256": "cbf03635f0afc03eaca734b0a34dc6e70076135a17b1b06a5ccb71f45d39cb96"
+    }
+  },
+  "verification": {
+    "originalResourceBundle": {
+      "bytes": 5109855,
+      "sha256": "4d2b364f7ecc4afaa3255c188fda4ce470eea1733a66e8e90ac88b00fcc6c939"
+    },
+    "symbols": {
+      "bytes": 2194884,
+      "sha256": "995ef3b8d1f3f6c507482a77e628a1a7322e89395c1bc2035be5135663a39ab8"
+    },
+    "importCount": 345,
+    "exportCount": 138,
+    "originalImportsAndExportsMatch": true,
+    "installedGame": true,
+    "engineStartMs": 266,
+    "menuReadyMs": 6529,
+    "newMissionLaunch": true,
+    "mission": "Quest for the Holy Chalice",
+    "missionLoad": {
+      "elapsedMs": 7711.34,
+      "frames": 926,
+      "gameDraws": 11,
+      "longestDrawGapMs": 2991.67,
+      "over50Ms": 0,
+      "worldReadyMs": 7694.41,
+      "worstMs": 11.25
+    },
+    "saveReload": null
+  },
+  "assetCommit": "527f93483be45b4670a6138438ea264534ab0490"
+}

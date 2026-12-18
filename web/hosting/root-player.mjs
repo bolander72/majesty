@@ -10,26 +10,20 @@ export async function prepareRootPlayer({search = location.search,
   try {
     const game = client.games?.find(game => game.id === 'majesty');
     if (!game) throw Error('The original game configuration is unavailable.');
-    if ((await client.status('majesty'))?.status?.state !== 'ready') {
-      await ensureAssets('majesty', {
-        status: id => client.status(id),
-        importZip: (id, file) => client.importZip(id, file),
-        importFiles: (id, files) => client.importFiles(id, files),
-        signal, progress: () => {},
-      });
-    }
+    const prepare = id => ensureAssets(id, {
+      status: gameId => client.status(gameId),
+      importZip: (gameId, file) => client.importZip(gameId, file),
+      importFiles: (gameId, files) => client.importFiles(gameId, files),
+      signal, download: client.download, derive: client.derive,
+    });
+    if ((await client.status('majesty'))?.status?.state !== 'ready') await prepare('majesty');
     signal?.throwIfAborted();
     const {contentStorageId, defaultContentStorageId, ...original} = game;
     const contentId = game.defaultContentStorageId;
     if (['majesty-alchemist-v1-campaign3', 'majesty-alchemist-demo-v1', COMMUNITY_STORAGE_ID].includes(contentId)) {
       if (!client.games.some(item => item.id === contentId))
         throw Error('The configured community collection is unavailable.');
-      await ensureAssets(contentId, {
-        status: id => client.status(id),
-        importZip: (id, file) => client.importZip(id, file),
-        importFiles: (id, files) => client.importFiles(id, files),
-        signal, progress: () => {},
-      });
+      await prepare(contentId);
       signal?.throwIfAborted();
       return [{...original, contentStorageId: contentId}];
     }

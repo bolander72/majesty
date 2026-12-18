@@ -1,0 +1,82 @@
+--- a/dx/tests/dx_tests.cpp
++++ b/dx/tests/dx_tests.cpp
+@@ -3131,6 +3131,71 @@
+     call_shim(tramp("KERNEL32.dll", "DeleteCriticalSection"), {cs});
+     CHECK_EQ(g_dirty_count, 0u); // every range closed with its lock
+     reset_ddraw_for_test();
++}
++
++static void bench_live_text() {
++    const char *v = recomp_env("DDRAW_CPU_SNAPSHOT_ONLY");
++    const bool had = v != nullptr;
++    const std::string old = v ? v : "";
++    os_setenv("RECOMP_DDRAW_CPU_SNAPSHOT_ONLY", "1");
++    rec_reset();
++    CHECK_EQ(call_method(rec_dd(), DD_SetDisplayMode, {640, 480, 16}), DD_OK);
++    const uint32_t surface = make_offscreen_for_test(1920, 1080, 16);
++    ComObj *o = rec_obj(surface);
++    CHECK(o && o->bpp == 16);
++    const uint32_t desc = sc(0xa80);
++    gm_zero(desc, DDSD_SIZE);
++    wr32(desc, DDSD_SIZE);
++    const uint32_t clock = tramp("WINMM.dll", "timeGetTime");
++    const uint32_t enter = tramp("KERNEL32.dll", "EnterCriticalSection");
++    const uint32_t leave = tramp("KERNEL32.dll", "LeaveCriticalSection");
++    const uint32_t lock = tramp("KERNEL32.dll", "GlobalLock");
++    const uint32_t unlock = tramp("KERNEL32.dll", "GlobalUnlock");
++    const uint32_t cs = sc(0xb50);
++    call_shim(tramp("KERNEL32.dll", "InitializeCriticalSection"), {cs});
++    for (int cycle = 0; cycle < 7; ++cycle) {
++        reset_ddraw_for_test();
++        ddraw_set_present_callbacks(recorder_present_write, recorder_present_seal);
++        auto frame = host_frame_current();
++        const uint16_t ink = uint16_t(0x5432 + cycle);
++        const uint64_t start = os_monotonic_ns();
++        for (int i = 0; i < 185; ++i) {
++            CHECK_EQ(call_method(surface, S_Lock, {0, desc, DDLOCK_WAIT, 0}), DD_OK);
++            const uint32_t x = 20 + (i % 15) * 120, y = 45 + (i / 15) * 74;
++            for (uint32_t glyph = 0; glyph < 12; ++glyph) {
++                call_shim(clock, {});
++                call_shim(enter, {cs});
++                call_shim(lock, {cs});
++                for (uint32_t row = 0; row < 10; ++row) {
++                    const uint32_t dst = o->pixels + (y + row) * o->pitch + (x + glyph * 8 + row % 2 * 4) * 2;
++                    wr16(dst, ink);
++                    wr16(dst + 2, ink);
++                }
++                call_shim(unlock, {cs});
++                call_shim(leave, {cs});
++            }
++            CHECK_EQ(call_method(surface, S_Unlock, {0}), DD_OK);
++        }
++        const uint64_t elapsed = os_monotonic_ns() - start;
++        CHECK(host_frame_cpu_snapshot(frame));
++        CHECK_EQ(host_frame_record_count(frame), 0u);
++        for (int i = 0; i < 185; ++i) {
++            const uint32_t x = 20 + (i % 15) * 120, y = 45 + (i / 15) * 74;
++            for (uint32_t row = 0; row < 10; ++row)
++                for (uint32_t col = 0; col < 96; ++col)
++                    CHECK_EQ(rd16(o->pixels + (y + row) * o->pitch + (x + col) * 2),
++                             col % 8 / 2 == row % 2 * 2 ? ink : 0);
++        }
++        if (cycle)
++            printf("snapshot labels: %llu us\n", (unsigned long long)(elapsed / 1000));
++        ddraw_set_present_callbacks(nullptr, nullptr);
++    }
++    call_shim(tramp("KERNEL32.dll", "DeleteCriticalSection"), {cs});
++    reset_ddraw_for_test();
++    if (had)
++        os_setenv("RECOMP_DDRAW_CPU_SNAPSHOT_ONLY", old.c_str());
++    else
++        os_unsetenv("RECOMP_DDRAW_CPU_SNAPSHOT_ONLY");
+ }
+
+ static void test_lock_write_records() {
+@@ -14364,6 +14429,7 @@
+         {"D3D11 hardware path", test_d3d11_texel_copy_hardware},
+         {"overlapping self-blit", test_overlapping_self_blit},
+         {"lock write tracking", test_lock_write_tracking},
++        {"snapshot labels", bench_live_text},
+         {"D3D11 scaffold", test_d3d11_scaffold},
+         {"D3DX math and blob", test_d3dx_math_and_blob},
+         {"vtable integrity", test_vtable_integrity},

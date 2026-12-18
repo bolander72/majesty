@@ -39,12 +39,14 @@ export async function launcherClient({signal, WorkerClass = Worker, fetchFile = 
       worker.postMessage({id: n, cmd, game, ...args});
     });
   };
-  const importGame = async (id, args) => {
-    const r = await call('import', id, args);
+  const importGame = async (id, args, cmd = 'import') => {
+    const r = await call(cmd, id, args);
     if (r?.result !== 'done') throw Error(r?.error || 'Game preparation did not finish.');
     return r;
   };
   return {games, status: id => call('status', id, {brief: true}),
+    download: (record, folder) => call('download', 'majesty', {record, folder}),
+    derive: (id, recipe) => importGame(id, {recipe}, 'derive'),
     importZip: (id, file) => importGame(id, {kind: 'zip', file}),
     importFiles: (id, files) => importGame(id, {kind: 'files', files}), close};
 }
