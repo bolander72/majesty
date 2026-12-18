@@ -1,0 +1,77 @@
+diff --git a/dx/tests/dx_tests.cpp b/dx/tests/dx_tests.cpp
+index 7771a52..77e32b6 100644
+--- a/dx/tests/dx_tests.cpp
++++ b/dx/tests/dx_tests.cpp
+@@ -2890,6 +2890,64 @@ static void test_lock_write_tracking() {
+     reset_ddraw_for_test();
+ }
+
++// Opt-in sparse text workload. Replay the same stores on both builds.
++// Check every recorded span outside the timed region. No FPS threshold.
++static void test_text_row_writes() {
++    if (!getenv("DX_TEXT_BENCH"))
++        return;
++    rec_reset();
++    CHECK_EQ(call_method(rec_dd(), DD_SetDisplayMode, {640, 480, 16}), DD_OK);
++    const uint32_t surface = make_offscreen_for_test(1920, 1080, 16);
++    ComObj *o = rec_obj(surface);
++    CHECK(o && o->bpp == 16);
++    if (!o || o->bpp != 16)
++        return;
++    const uint32_t desc = sc(0xa80);
++    gm_zero(desc, DDSD_SIZE);
++    wr32(desc + DDSD_OFF_dwSize, DDSD_SIZE);
++    const uint32_t clock = tramp("WINMM.dll", "timeGetTime");
++    const uint32_t thread = tramp("KERNEL32.dll", "GetCurrentThreadId");
++    // Warm once, then alternate ink so the same label positions change.
++    constexpr int count = 185;
++    for (int cycle = 0; cycle <= 5; ++cycle) {
++        reset_ddraw_for_test();
++        const uint16_t ink = uint16_t(0x5432 + cycle);
++        const uint64_t start = os_monotonic_ns();
++        for (int i = 0; i < count; ++i) {
++            CHECK_EQ(call_method(surface, S_Lock, {0, desc, DDLOCK_WAIT, 0}), DD_OK);
++            call_shim(clock, {});
++            call_shim(thread, {});
++            const uint32_t x = 20 + (i % 15) * 120, y = 45 + (i / 15) * 74;
++            for (uint32_t row = 0; row < 10; ++row) {
++                const uint32_t dst = o->pixels + (y + row) * o->pitch + x * 2;
++                for (uint32_t column = (row % 2) * 4; column < 96; column += 8) {
++                    wr16(dst + 2 * column, ink);
++                    wr16(dst + 2 * column + 2, ink);
++                }
++            }
++            CHECK_EQ(call_method(surface, S_Unlock, {0}), DD_OK);
++        }
++        const uint64_t elapsed = os_monotonic_ns() - start;
++        const HostFrameHandle f = host_frame_current();
++        CHECK_EQ(host_frame_record_count(f), uint32_t(count * 120));
++        for (uint32_t i = 0; i < host_frame_record_count(f); ++i) {
++            const HostBlitRecord *r = host_frame_record(f, i);
++            const int label = int(i / 120), row = int(i / 12 % 10);
++            CHECK(r && r->cpu_pixels && r->cpu_bpp == 16 && r->cpu_pitch == 4 && r->h == 1 &&
++                  r->w == 2);
++            if (!r || !r->cpu_pixels || r->cpu_pitch != 4)
++                continue;
++            CHECK_EQ(r->dst_x, 20 + label % 15 * 120 + row % 2 * 4 + int(i % 12) * 8);
++            CHECK_EQ(r->dst_y, 45 + label / 15 * 74 + row);
++            const uint16_t pixels[] = {ink, ink};
++            CHECK_EQ(memcmp(r->cpu_pixels, pixels, sizeof pixels), 0);
++        }
++        if (cycle)
++            printf("185 sparse labels: %llu us\n", (unsigned long long)(elapsed / 1000));
++    }
++    reset_ddraw_for_test();
++}
++
+ static void test_lock_write_records() {
+     rec_reset();
+     uint32_t rt = make_render_target_for_test(64, 64, 8);
+@@ -12659,6 +12717,7 @@ int main() {
+         {"D3D11 hardware path", test_d3d11_texel_copy_hardware},
+         {"overlapping self-blit", test_overlapping_self_blit},
+         {"lock write tracking", test_lock_write_tracking},
++        {"text row writes", test_text_row_writes},
+         {"D3D11 scaffold", test_d3d11_scaffold},
+         {"D3DX math and blob", test_d3dx_math_and_blob},
+         {"vtable integrity", test_vtable_integrity},

@@ -5,6 +5,111 @@ uncaught guest exits. The earlier Alchemist missing-campaign-functions fix and
 fog fix remain enabled. A generic guest exit code does not identify the cause
 of a later unrelated crash.
 
+## Visible unit names and DirectDraw row tracking
+
+The rebuilt [browser engine](../deploy/visible-names-release.json) kept names
+and health bars visible while scrolling through a Day 11 game with 185 heroes
+and 58 buildings. At 1920 × 1080 the player produced 377 fresh frames in
+9.76 seconds. The comparison uses completed game frames and excludes repeats.
+
+| Engine | Samples | Fresh frames/s | 95th percentile frame gap | Gaps above 50 ms |
+| --- | ---: | ---: | ---: | ---: |
+| [Previous player](majesty-performance-audit.md#scrolling-with-185-heroes) | 3 | 37.87 | 42.72 ms | 18 |
+| Rebuilt player | 1 | 38.62 | 41.72 ms | 6 |
+
+One short sample cannot establish a sustained improvement. With names hidden
+the previous player reached 66.42 frames/s. The gap remains substantial.
+The new trial reached the menu from `/` in 11.88 seconds, loaded the saved
+game, resized from 800 × 600 to 1080p and back, and successfully reloaded a
+new save in the same session. It did not cover co-op or a long play session.
+
+The earlier profile sampled the original offscreen unlock at `005181b0`.
+The original image also calls `timeGetTime` at `00527d66` and conditionally
+calls `GetCurrentThreadId` at `00537ba5`. Sampling cannot determine how often
+these calls fall inside a name draw's surface lock.
+
+DirectDraw tracks the span of translated stores between Lock and Unlock.
+When an import might have written pixels outside that span, Unlock compares
+the entire locked rectangle. A 1920 × 1080 16-bit surface occupies 4,147,200
+bytes. A label confined to ten rows needs at most 38,400 bytes per image for
+the initial row comparison. The original code can lose this advantage even
+when the only intervening import is a clock or thread ID lookup.
+
+`patches/recomp-kit-text-row-tracking.patch` uses the kit's existing
+`imports_call_leaves_surfaces()` contract for thread ID and ordinary or pinned
+millisecond reads. The clock, trace calls, return values and scheduler run as
+before. The live host installs a custom clock. Its `timeGetTime` can run host
+callbacks, so it still triggers a full comparison. A thread ID read can
+preserve tracking in the game.
+A regression test includes a clock callback that writes an untracked pixel.
+The patch leaves names, health bars, fonts, simulation and saves unchanged.
+
+### Reproduce without launching the game
+
+Run `scripts/test-text-row-tracking.sh` from a checkout with the pinned
+upstream repositories, kit build dependencies and a kit-ready Python.
+Set `PYTHON` to its absolute path if using a different virtual environment.
+The script creates a private directory under `output/` and uses the official
+single-job test driver. CMake can fetch SDL and glslang on first use.
+It disables FFmpeg, retains the original offline DirectX target and applies
+the browser patch's runtime, COM registrations and test driver. Both runs
+use the same offline baseline to isolate the effect of row tracking.
+
+The optional `recomp-kit-text-row-bench.patch` lives only in the test copy.
+The benchmark uses 185 separate full-surface locks, one clock and thread
+query per lock, and sparse stores in 96 × 10 rectangles. Each update changes
+the ink. The test checks all 22,200 recorded spans, their locations and the
+payload bytes outside the timed region. Each test run warms once, then times
+five iterations. There are two runs per build. These synthetic patterns are
+a favorable case for tracking. They omit font layout, simulation, GPU work
+and presentation. The hosted CPU snapshot path can also change this cost.
+
+In a local macOS run, the median fell from **22.303 ms to 3.761 ms**
+for 185 simulated label updates (83% less time in this workload). Each
+candidate run passed 682,868 checks with the benchmark enabled. The
+tracking patch alone passed 141,175 DirectX checks. With the verified game
+executable, the runtime suite reported 2,274 checks, zero failures and three
+skips for absent data imports, an auxiliary DLL and string resources.
+
+### Rebuild the community player
+
+Use the pinned upstream game and kit from [setup](../README.md#build), Python
+3.12 with the kit development requirements, CMake, Ninja, Emscripten 6.0.10
+and a local Ghidra analysis of the verified GOG executable. Keep the game
+files and generated translations in ignored directories. Use a fresh output
+path for each build. To get the shipped resources without touching a local
+deployment, run the hosting builder in a separate output directory.
+
+```sh
+git fetch origin codex/community-expansions
+git clone https://github.com/Phantomstar721/majesty-gold-hd-mod-manager.git output/manager
+git -C output/manager checkout --detach b7b36f17cd897c5f95d9e84d6b99194ad6cae6bb
+source upstream/majesty-recomp/.venv/bin/activate
+source .tools/emsdk/emsdk_env.sh
+python -c "import runpy, pathlib; runpy.run_path('scripts/build-vercel.py')['build'](pathlib.Path('output/player-base').resolve())"
+nice -n 15 python scripts/build-player-engine.py \
+  --exe "upstream/majesty-recomp/original/gog/MajestyHD - Old.exe" \
+  --analysis upstream/majesty-recomp/analysis \
+  --player output/player-base/static/majesty \
+  --manager output/manager --out output/rebuild
+```
+
+The builder checks out isolated game and kit trees, restores the DirectPlay,
+read window, checkpoint, input and pixel comparison sources, and verifies the
+guild controls from commit `0cd1ee7`. It checks the resource bundle and JS
+before extracting 13 community files. It regenerates six private modules with
+the official translator. Add `--stage-only` to stop there. The full build runs
+the official web driver with one job, checks the resulting data package and
+prepares the matching JS in `output/rebuild/game/build/web/recomp`. Build paths
+can change the WASM hash. The local command does not publish anything.
+
+The tested engine retained all 26,237 symbol records, 345 imports, 138 exports
+and the exact resource package. The full native DirectX and DirectPlay suites
+passed 182,962 and 34,151 checks respectively. The Git deployment verifies
+the pinned compressed WASM and JS together with the launch page, routes and
+game manifest. Revert the release binding as a unit to roll back. Save paths
+and formats are unchanged.
+
 ## Reuse completed GPU composites
 
 The October 19 investigation traced recurring allocations to

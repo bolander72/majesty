@@ -1,5 +1,10 @@
 # Changelog
 
+## Visible name performance and engine rebuild (unreleased)
+
+- Restore the missing browser build sources and publish a matched WASM and JavaScript pair for Git deployments. Keep the existing game data, root launch flow and saves.
+- Preserve DirectDraw row tracking across thread ID and ordinary clock reads. A [short 185-hero test](docs/browser-gameplay-performance.md#visible-unit-names-and-directdraw-row-tracking) measured 38.6 fresh frames/s with names and health bars visible, compared with 37.9 previously. A sustained improvement remains unconfirmed.
+
 ## Browser startup and high-level durability — December 17, 2026 (unreleased)
 
 - Recompile community scripts with one definition per file. Local startup with an installed collection fell from 24.96 to 12.08 seconds. Keep direct entry and centered loading at the root.

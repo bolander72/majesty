@@ -12,29 +12,7 @@ if [ ! -d "$MAJESTY_PROJECT/.git" ]; then
   git -C "$MAJESTY_PROJECT" checkout 21186b12979414f6eb4a83db47a1283a8d8fbfea
   git -C "$MAJESTY_PROJECT" submodule update --init --recursive
 fi
-apply_browser_patch() {
-  if git -C "$1" apply --check "$2" 2>/dev/null; then
-    git -C "$1" apply "$2"
-  elif ! git -C "$1" apply --reverse --check "$2" 2>/dev/null; then
-    echo "The browser patch conflicts with local changes in $1; preserve those changes and resolve the patch." >&2
-    exit 1
-  fi
-}
-apply_browser_patch "$MAJESTY_PROJECT/kit" "$MAJESTY_WORKSPACE/patches/recomp-kit-browser.patch"
-apply_browser_patch "$MAJESTY_PROJECT/kit" "$MAJESTY_WORKSPACE/patches/recomp-kit-startup-import-copy.patch"
-apply_browser_patch "$MAJESTY_PROJECT/kit" "$MAJESTY_WORKSPACE/patches/recomp-kit-call-return-cache.patch"
-apply_browser_patch "$MAJESTY_PROJECT/kit" "$MAJESTY_WORKSPACE/patches/recomp-kit-audio-channel-lifetime.patch"
-apply_browser_patch "$MAJESTY_PROJECT/kit" "$MAJESTY_WORKSPACE/patches/recomp-kit-audio-channel-lifetime-tests.patch"
-apply_browser_patch "$MAJESTY_PROJECT" "$MAJESTY_WORKSPACE/patches/majesty-browser-defaults.patch"
-# Authored adapters are absent from the pinned upstream; preserve existing edits.
-for native_source in "$MAJESTY_WORKSPACE/native/browser/"*; do
-  native_target="$MAJESTY_PROJECT/$(basename "$native_source")"
-  if [ ! -e "$native_target" ]; then cp "$native_source" "$native_target"; fi
-done
-apply_browser_patch "$MAJESTY_PROJECT" "$MAJESTY_WORKSPACE/patches/majesty-menu-version-label.patch"
-cp "$MAJESTY_WORKSPACE/native/cheats/instant_level.h" "$MAJESTY_PROJECT/majesty-instant-level.h"
-cp "$MAJESTY_WORKSPACE/patches/majesty-cheats.h" "$MAJESTY_PROJECT/majesty-cheats.h"
-apply_browser_patch "$MAJESTY_PROJECT" "$MAJESTY_WORKSPACE/patches/majesty-cheats.patch"
+bash "$MAJESTY_WORKSPACE/scripts/apply-browser-patches.sh" "$MAJESTY_PROJECT"
 if [ ! -x "$MAJESTY_PROJECT/.venv/bin/python" ]; then
   "$MAJESTY_PYTHON" -m venv "$MAJESTY_PROJECT/.venv"
 fi

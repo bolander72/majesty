@@ -1,0 +1,61 @@
+--- a/dx/ddraw.cpp
++++ b/dx/ddraw.cpp
+@@ -1,3 +1,4 @@
++#include "pixel_compare.h"
+ #include "../runtime/gdi32_internal.h"
+ #include "../runtime/display_seam.h"
+ #include "passes.h"
+@@ -2278,7 +2279,7 @@
+     for (int32_t y = r[1]; y < r[3]; ++y) {
+         uint8_t *was = baseline_row(b, y) + off;
+         const uint8_t *now = surface_row(s, y) + off;
+-        if (!memcmp(was, now, n))
++        if (pixel_bytes_equal(was, now, n))
+             continue;
+         memcpy(was, now, n);
+         if (y < y0)
+@@ -2571,7 +2572,7 @@
+         return sh.bytes.data() + (size_t)y * sh.row_bytes;
+     };
+     auto row_differs = [&](int32_t y) {
+-        return memcmp(row_was(y), row_now(y), (size_t)sh.row_bytes) != 0;
++        return !pixel_bytes_equal(row_was(y), row_now(y), (size_t)sh.row_bytes);
+     };
+     int32_t band0 = 0, band1 = lh - 1;
+     if (narrowed) {
+@@ -2597,7 +2598,7 @@
+     for (int32_t y = band0; y <= band1; ++y) {
+         const uint8_t *was = row_was(y);
+         const uint8_t *now = row_now(y);
+-        if (!memcmp(was, now, (size_t)sh.row_bytes))
++        if (pixel_bytes_equal(was, now, (size_t)sh.row_bytes))
+             continue;
+         // Unchanged stretches are skipped eight bytes at a time, whole pixels
+         // of them when the pixel size divides eight; what is left is compared
+--- /dev/null
++++ b/dx/pixel_compare.h
+@@ -0,0 +1,24 @@
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#ifdef __wasm_simd128__
++#include <wasm_simd128.h>
++#endif
++
++// Compare only the readable bytes of each row. The scalar tail also handles
++// non-SIMD targets and rows whose width is not a multiple of 16.
++inline bool pixel_bytes_equal(const void *left, const void *right, size_t bytes) {
++    const auto *a = static_cast<const uint8_t *>(left);
++    const auto *b = static_cast<const uint8_t *>(right);
++#ifdef __wasm_simd128__
++    while (bytes >= 16) {
++        if (wasm_v128_any_true(wasm_v128_xor(wasm_v128_load(a), wasm_v128_load(b))))
++            return false;
++        a += 16;
++        b += 16;
++        bytes -= 16;
++    }
++#endif
++    return !bytes || std::memcmp(a, b, bytes) == 0;
++}

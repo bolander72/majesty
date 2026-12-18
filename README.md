@@ -149,6 +149,10 @@ exports its functions through Ghidra, packages the game data for local import,
 and builds the browser target. It links the installed game into the upstream
 checkout's ignored `original/gog` directory.
 
+To reproduce the hosted community engine, follow the
+[community player rebuild](docs/browser-gameplay-performance.md#rebuild-the-community-player)
+after setup. It restores the pinned release inputs in a separate checkout.
+
 For subsequent builds:
 
 ```sh
