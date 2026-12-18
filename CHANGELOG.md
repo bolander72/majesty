@@ -6,6 +6,7 @@
 - Reuse identical verified downloads across editions, stream archive hashes with fewer copies and skip unused Frontier modules on ordinary launches.
 - Share WebGPU completion requests for identical queued work. A 65-hero trial held near 29 fresh frames per second before and after the change.
 - Correct large HP percentages in community retreat and healing decisions. Give living Spellsingers and Troubadours at levels 100–1,000 a maximum HP floor of four times their level while preserving existing injuries.
+- Fix repeated layout rebuilds after a 1080p session. Verify scrolling and save/reload with 185 heroes.
 - Document [measurements, save checks and remaining limits](docs/majesty-performance-audit.md).
 
 ## Bards Hall world scale — November 12, 2026

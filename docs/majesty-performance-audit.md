@@ -7,8 +7,8 @@ The largest measured delay was inside engine startup. The SDK produced a
 of the same scripts with one definition per file cut the library to 2.65 MB.
 With the hero fixes included, the returning player reached the native menu
 in **12.08 seconds**, down from **24.96 seconds**. A crowded mission ran at
-about 29 fresh frames per second in both builds. Sustained late-game speed
-remains the main open performance question.
+about 29 uploads per second in both builds. In a separate 185-hero test,
+scrolling averaged 37.9 fresh frames/s with names and 66.4 with names hidden.
 
 ## Startup
 
@@ -82,7 +82,7 @@ The display ran at 120 Hz. Count fresh 1,920,000-byte texture uploads from the
 per build and compute upload gaps within each sample. Percentiles use the
 nearest rank. The reload sample covers another five 15-second windows.
 
-| Sample | Fresh frames/s | Median gap | 95th percentile | 99th percentile | Worst gap |
+| Sample | Uploads/s | Median gap | 95th percentile | 99th percentile | Worst gap |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Old scripts and original queue | 28.73 | 38.75 ms | 53.96 ms | 57.35 ms | 60.06 ms |
 | Final build | 28.80 | 43.64 ms | 53.74 ms | 55.81 ms | 58.10 ms |
@@ -116,6 +116,65 @@ node scripts/inspect-performance-kingdom.mjs INPUT.GMP EXPECTED_SHA256 REPORT.js
 | Crowded input | `1e24d7dd2d5ba1c2919e3a7b803e5601713bee142e097f585b249149c44b0160` |
 | First save | `cebdbc9d4be9f7baf07cc0ffda2932be641fa81dea6b7c23fe17862004de40fe` |
 | Save after reload | `a110446ee0a2a78f1c6bd6fd3c31d1a141209d9a95f2bbdfb06573290bb7228c` |
+
+## Scrolling with 185 heroes
+
+For faster scrolling in a crowd, click the **lower of the two person icons
+beside the minimap**. This native button toggles unit names. Health bars
+have their own button immediately above it. Both settings retain the player's
+choice. The release leaves names enabled for players who use them.
+
+The same private Day 11 save with 185 living heroes with AI and 58 completed
+buildings started each test. The original 65-hero fixture gained 40 each of
+Rangers, Warriors and Rogues. Spawn scripts were removed before testing.
+Each run used a visible 1920 × 1080 game at 120 Hz, five seconds stationary
+and three 9.76-second scrolling samples. Move the pointer to the left, right,
+bottom and top edge midpoints in order, twice per sample, holding about
+1.18 seconds per edge. Pool only gaps within samples.
+
+| Display | Stationary fresh frames/s | Scrolling fresh frames/s | Scrolling p95 gap | Gaps over 50 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Names and health bars | 26.8 | 37.87 | 42.72 ms | 18 |
+| Health bars only | 28.0 | 66.42 | 33.64 ms | 7 |
+| Names only | 25.2 | 38.32 | 43.29 ms | 37 |
+
+A separate profiled session measured 29–34, 55 and 34–36 fresh frames/s
+as names went on, off and on. Profiling adds overhead. The original
+`-useddblit` and `-compatibleblit` options gave 37.94 and 38.62 with names
+visible. Neither is enabled. The biggest measured cost here is displaying
+unit names. Speeding up that path while retaining the text remains open.
+
+For a settled mission in an owned, guarded test tab, run the probe through
+the existing driver, scroll as above, then read the result after 9.76 seconds.
+
+```sh
+python3 scripts/run-owned-browser-command.py "$TRIAL" eval "$(cat scripts/measure-gameplay-frames.js)"
+python3 scripts/run-owned-browser-command.py "$TRIAL" eval 'window.majestyFrameSample'
+```
+
+The probe counts submissions drawing a new composite. Copy-only repeats
+and extra uploads are separate. These are submission rates, not physical
+display measurements. Hidden, resized and mismatched samples are invalid.
+The probe is excluded from the player. The Day 13 save retained all 185
+heroes with AI and 58 completed buildings. A fresh launch resumed it with
+names visible and measured 364 fresh compositions, 807 repeats and 368
+uploads in 9.76 seconds (37.3 fresh frames/s).
+
+| Private checkpoint | SHA-256 |
+| --- | --- |
+| Day 11, 185 heroes | `020a272e8d0d988b9bb87feb721a303d360372710bffabfdabc075269704c99d` |
+| Day 13, after profiling | `581d9a0f6b76a1ecccc6b4e639f94a06767cf12387d5ec6fd12ea616c81e684c` |
+
+### Returning from 1080p
+
+At 1920 × 1080 the generated HUD can shadow the installed source template.
+On restart the game rejected that input and retried the layout rebuild
+2,105 times over 20 seconds at 1280 × 800, stretching an 800 × 600 image.
+The player now removes only the exact generated HUD in the active profile
+after verifying the installed fallback. Customized layouts remain untouched.
+At 1280 × 800, 1440 × 900 and 1920 × 1080 each resize rebuilt once, with
+zero retries during play. A second launch after 1080p also passed. Changing
+the internal resolution prevents a direct frame-rate comparison for this fix.
 
 ## Level 1,000 durability
 
@@ -216,11 +275,11 @@ three SDK libraries, the layout and the patch before updating any pins.
 - A clean build using only Git-tracked files matched the browser-tested site
   byte for byte. The unmodified engine has decompressed SHA-256
   `e37eb16601316c3322018e54391414bee3c63bb92366921b3dabd6ba0bb1c1f8`.
-- 175 focused Node tests passed, covering hosting, content, backups, memory,
+- 180 focused Node tests passed, covering hosting, content, backups, memory,
   controls and launch routes. The backup suite expects a historical staged
   directory. An isolated test copy pointed that directory at the actual
   rebuilt static files and used the project-patched kit player.
-- 115 focused Python tests and 38 subtests passed, including release checks,
+- 121 focused Python tests and 48 subtests passed, including release checks,
   SDK reconstruction, helper arithmetic, class selection and source drift.
 - The official one-job macOS `instant_hero_level_tests` target passed 43,208
   checks. The isolated test kit used the original DirectX CMake list because
@@ -231,10 +290,5 @@ three SDK libraries, the layout and the patch before updating any pins.
   custom-file refusal. Going back to a build predating these hashes can
   trigger that refusal. For rollback, release a compatible updater that
   recognizes the new hashes. Preserve profiles and expect saved HP to persist.
-- All browser measurements were local. A hosted preview, cold-network
-  timing and a multi-hour soak remain outstanding. For the next performance
-  pass, compare a busy late-game save while paused, while simulating with a
-  stationary camera and while scrolling at desktop resolution. Record fresh
-  uploads, long gaps, simulation progress and process memory over time.
-  Separate simulation cost from redraw and presentation before changing
-  pathfinding, AI frequency or the engine's timing.
+- All browser measurements were local. Cold-network timing, a multi-hour
+  soak and live gameplay on the hosted preview remain outstanding.

@@ -9,6 +9,9 @@ import urllib.request
 # Reviewed changes to modules shared by both sides of the archived release.
 # Bind both versions explicitly so drift in the source or archive still fails.
 PLAYER_MODULES = {
+    'static/hosting/menu-text.mjs': (
+        '4df606b8e972562b44fd5fc4548002062c098d0b94e759b7a19c8a50c3c60147',
+        'bf7a9e039311fe38c7e2f0b3cb21ffb56f4173775e0c95612366cb999c79077f'),
     'static/hosting/runtime-safety.mjs': (
         '8aeb894daa1efb53bb36a4938107710a97f9cc8a8e90ab0e41bee4ca8857dcbe',
         '9df9243554ceeeb12224c963e4c881d659ef678bff69bef0e2a1f0dda3fc9437'),

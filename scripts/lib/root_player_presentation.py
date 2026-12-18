@@ -55,12 +55,14 @@ def install(root, output):
         inputs[name] = raw.decode('utf-8')
     html = inputs['static/index.html']
     start = 'rootPreparation.then(games => { preparedRootGames = games; return ('
+    cleanup = 'await removeMenuTextShadows({profilePath: displayProfilePath, signal});'
     if (html.count('</head>') != 1 or html.count('id="startup-art"') != 1
             or html.count(start) != 1 or html.count(OPTIONAL_MODULES) != 1
-            or html.count('Module.callMain(') != 1):
+            or html.count('Module.callMain(') != 1 or html.count(cleanup) != 1):
         raise ValueError('Review the centered root loading template')
     html = html.replace(start, PAINT_LOADING, 1)
     html = html.replace(OPTIONAL_MODULES, LOAD_ON_REQUEST, 1)
+    html = html.replace(cleanup, 'await removeMenuTextShadows({profilePath: displayProfilePath, game: dir, signal});')
     html = html.replace('Module.callMain(', 'performance.mark("majesty-engine-start");\n      Module.callMain(', 1)
     (output / pages[0]).write_text(html.replace('</head>', CENTERING + '</head>', 1))
     # Legacy links keep their selected save profile and fragment, but never

@@ -23,8 +23,10 @@ translations and local trial output are excluded. See
 [GitHub asset distribution](docs/github-assets.md).
 
 See the [performance and hero durability audit](docs/majesty-performance-audit.md)
-for local startup measurements, a 65-hero save and reload test, and the
-high-level Spellsinger and Troubadour health rules.
+for startup measurements, save checks with up to 185 heroes and high-level
+Spellsinger and Troubadour health rules. For faster scrolling in a crowd,
+use the lower of the two person icons beside the minimap to hide unit names.
+The upper button controls health bars separately.
 
 ## Current content milestone
 
