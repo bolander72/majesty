@@ -4,7 +4,8 @@
 
 - Move first-install archive and community file verification to the existing import worker. Start the next archive request while checking the current part.
 - Reduce file seeks and unnecessary thread wakeups during loading. Keep the existing save format and direct root launch.
-- Reduce pixel comparisons when drawing unit names. A [short 185-hero run](docs/browser-gameplay-performance.md#loading-and-visible-names) reached 42.4 fresh frames/s, up from 38.6. Menu time was nearly unchanged. Campaign loading still needs a timed test.
+- Reuse buffered script data, avoid repeated terrain table copies and retire the startup wait after initialization. One local [installed-game run](docs/browser-gameplay-performance.md#loading-and-visible-names) reached the menu in 6.53 seconds, down from 11.78. Quest for the Holy Chalice opened in 7.71 seconds with a three-second pause between game draws.
+- Reduce pixel comparisons when drawing unit names. A short 185-hero run on the earlier rendering build reached 42.4 fresh frames/s, up from 38.6.
 
 ## Visible name performance and engine rebuild (unreleased)
 

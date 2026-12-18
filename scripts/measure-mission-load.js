@@ -9,14 +9,43 @@
     throw Error('Mission sample needs a visible game before the first world loads');
 
   const sample = window.majestyMissionSample = {running: true, frames: 0, worstMs: 0, over50Ms: 0};
-  let start, last, frame, timer, afterReady = 0;
+  let start, last, frame, timer, afterReady = 0, lastDraw;
+  let restoreDraw;
+  // As in measure-gameplay-frames.js, this presenter only draws a full-screen
+  // triangle for a fresh composite. The browser can keep scheduling animation
+  // callbacks during a long gap between composites. Include both edge gaps.
+  function observeDraws() {
+    const target = window.GPURenderPassEncoder?.prototype;
+    const prior = target && Object.getOwnPropertyDescriptor(target, 'draw');
+    if (!prior?.configurable || typeof prior.value !== 'function') return;
+    function draw(...args) {
+      const result = Reflect.apply(prior.value, this, args);
+      const now = performance.now();
+      sample.longestDrawGapMs = Math.max(sample.longestDrawGapMs, now - lastDraw);
+      lastDraw = now;
+      sample.gameDraws++;
+      return result;
+    }
+    Object.defineProperty(target, 'draw', {...prior, value: draw});
+    lastDraw = start;
+    sample.gameDraws = sample.longestDrawGapMs = 0;
+    restoreDraw = () => {
+      if (target.draw === draw) Object.defineProperty(target, 'draw', prior);
+      else sample.drawTrackingLost = true;
+    };
+  }
   function finish(error) {
     clearTimeout(timer);
     cancelAnimationFrame(frame);
     window.removeEventListener('pointerdown', begin, true);
     document.removeEventListener('visibilitychange', invalidate);
+    restoreDraw?.();
     if (error) sample.error = error;
-    else sample.elapsedMs = last - start;
+    else {
+      sample.elapsedMs = last - start;
+      if (restoreDraw)
+        sample.longestDrawGapMs = Math.max(sample.longestDrawGapMs, last - lastDraw);
+    }
     sample.running = false;
   }
   function invalidate() { finish('Visibility changed'); }
@@ -40,6 +69,7 @@
     clearTimeout(timer);
     if (ready()) return finish('World already loaded');
     start = last = performance.now();
+    observeDraws();
     timer = setTimeout(() => finish('Mission sample timed out'), 30000);
     frame = requestAnimationFrame(tick);
   }

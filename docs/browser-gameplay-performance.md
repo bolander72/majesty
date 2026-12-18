@@ -7,6 +7,58 @@ of a later unrelated crash.
 
 ## Loading and visible names
 
+### Installed game and mission startup
+
+The [current player](../deploy/script-stream-release.json) reached the menu
+**5.25 seconds sooner** than the earlier PR #8 build in a local comparison.
+Each row is one returning visit to `/` with the collection already installed.
+Both mission runs started Quest for the Holy Chalice in an 800 × 600 window.
+
+| Player | Navigation to menu | Start Quest to world ready plus two browser frames |
+| --- | ---: | ---: |
+| [Earlier PR #8](../deploy/loading-and-labels-release.json) | 11.78 s | No comparable timing |
+| Buffered script reads only | 9.15 s | 8.93 s |
+| Current PR #8 | 6.53 s | 7.71 s |
+
+The game entered the engine at 0.27 s on the last run. The day-zero palace
+and quest controls were visible after loading. There were 926 browser
+animation callbacks during the wait. The longest callback gap was 11.25 ms,
+yet the game made only 11 WebGPU draws and went 2.99 s without one.
+This reproduces a stale game image while the page continues to run. A
+browser-wide hang remains unconfirmed. Neither fresh-install network time
+nor a new save/reload cycle was measured on this engine.
+
+A separate diagnostic build showed repeated 512-byte fills during script
+parsing and heavy allocation during terrain generation. That build added
+profiling overhead and is excluded from the timing comparison. Near the
+menu, cumulative guest file reads fell from roughly 1.49 million (705 MB)
+to 515 thousand (207 MB). These are sampled calls to the Windows file API.
+Repeated reads count toward the total even when served from memory.
+
+The [browser-specific adapters](../native/performance/script_stream.cpp)
+apply to the pinned Gold HD executable. They keep the active binary input
+buffer for short reads, position queries and rewinds on game `.bcd` files.
+The original runtime handles refills, busy streams, errors and other files.
+The ASCII shortcut applies to one uppercase byte after the runtime selects
+its wide conversion path. Startup processes messages once when initialization
+finishes early, retiring the remaining local three-second minimum. The game
+clock and multiplayer waits keep their original behavior.
+
+For each terrain tile the game constructs temporary strings and vectors
+even when a lookup finds an existing entry. The adapter reads existing
+entries and passes their weights directly to the original selector. Missing
+keys and unsupported layouts follow the original path. No table pointer is
+cached across tiles. With the owned executable in `MAJESTY_GAME_SOURCE`,
+`pytest tests/test_terrain_loading.py` compares the original copies and
+selection against direct selection over 30 seed and weight combinations.
+It checks the selected ID, next RNG state and source memory. The kit's
+`tools/test.py --native-test script_stream_tests --jobs 1` in a prepared
+game tests guest memory, call boundaries and fallbacks with stubbed calls.
+Set `RECOMP_LEGACY_SCRIPT_STREAM=1` in a local engine environment to compare
+with the original routines.
+
+### Earlier rendering comparison
+
 One local run per build scrolled through the same Day 11 save at 1920 × 1080
 with 185 heroes, 58 buildings, names and health bars visible. Each sample
 lasted 9.76 seconds. Fresh frames count newly composed game frames only.
@@ -21,7 +73,7 @@ There is no sustained rate estimate. The installed game entered the engine
 at 234 ms, leaving 11.55 seconds inside the engine before the menu appeared.
 The cold download changes below apply only to a fresh install.
 
-### Loading
+### Download and file access
 
 The existing import worker downloads and hashes the original archive, checks
 stock files and constructs the community edition. One extra part request can
@@ -39,18 +91,19 @@ use the existing path. Releasing an uncontended critical section no longer
 wakes sleeping workers. Registration and the waiter check share the scheduler
 mutex.
 
-The existing save opened. During the observed load window, 1,984 browser
+The existing save opened on the earlier rendering build. During that load, 1,984 browser
 animation callbacks had a maximum gap of 9.34 ms. These callbacks measure
 page responsiveness and can continue while the game itself is busy. The
 original timer watched stderr alone and missed the world-ready message.
-The click-to-play time, a fresh campaign start and a new save/reload cycle
-remain unverified for this build.
+That sample cannot establish a time to playable gameplay.
 
 For a future guarded run, evaluate `scripts/measure-mission-load.js` just
 before the first mission or save click in a fresh test tab. Read
 `window.majestyMissionSample` after it stops. The probe observes both output
 streams in the bounded game log. It records the first world-ready message
-and two further browser frames. Confirm the playable scene separately. A
+and two further browser frames. It also counts fresh WebGPU draws when the
+encoder is observable, including the gaps before the first draw and after
+the last. Confirm the playable scene separately. A
 missing marker, hidden tab or timeout invalidates the measurement. The probe
 ships outside the player and never starts a browser.
 

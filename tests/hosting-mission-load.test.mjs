@@ -49,3 +49,42 @@ test('a stale signal, missing click, hidden page or timeout cannot produce a loa
     assert.equal(t.sample.elapsedMs, undefined);
   }
 });
+
+test('game draws can stop while the browser keeps ticking, including the edges of the wait', () => {
+  const t = trial();
+  class Encoder { draw(...args) { return [this, ...args]; } }
+  const original = Encoder.prototype.draw;
+  t.window.GPURenderPassEncoder = Encoder;
+  const encoder = new Encoder();
+  t.click();
+  for (let i = 0; i < 100; i++) t.advance(10);
+  assert.deepEqual(encoder.draw(3, 2), [encoder, 3, 2]);
+  t.advance(10);
+  encoder.draw(3);
+  for (let i = 0; i < 150; i++) t.advance(10);
+  t.window.recompLog.push(marker);
+  t.advance(10);
+  t.advance(10);
+  t.advance(10);
+  assert.equal(t.sample.gameDraws, 2);
+  assert.equal(t.sample.longestDrawGapMs, 1530);
+  assert.equal(t.sample.worstMs, 10);
+  assert.equal(Encoder.prototype.draw, original);
+});
+
+test('an invalidated mission probe restores only its own draw observer', () => {
+  for (const replace of [true, false]) {
+    const t = trial();
+    class Encoder { draw() {} }
+    const original = Encoder.prototype.draw;
+    const next = () => {};
+    t.window.GPURenderPassEncoder = Encoder;
+    t.click();
+    assert.notEqual(Encoder.prototype.draw, original);
+    if (replace) Encoder.prototype.draw = next;
+    t.expire();
+    assert.equal(Encoder.prototype.draw, replace ? next : original);
+    assert.equal(Boolean(t.sample.drawTrackingLost), replace);
+    assert.ok(t.idle() && t.sample.error);
+  }
+});

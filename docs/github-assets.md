@@ -17,8 +17,9 @@ No part or whole archive is buffered in JavaScript memory.
 `deploy/hosted-release.json`, `deploy/loading-art.json` and
 `deploy/content-release.json` pin the other resources. Their bytes and engine
 hashes are unchanged. The build validates the engine history against
-`deploy/visible-names-release.json`, then downloads the JavaScript and Brotli
-WASM pair pinned in `deploy/loading-and-labels-release.json`. The original
+`deploy/visible-names-release.json` and `deploy/loading-and-labels-release.json`,
+then downloads only the JavaScript and Brotli WASM pair pinned in
+`deploy/script-stream-release.json`. The original
 resource bundle stays in place. Fresh browsers download the large archive
 and patches directly from GitHub. Vercel serves the built player.
 Returning players reuse their installed collections and existing save paths.

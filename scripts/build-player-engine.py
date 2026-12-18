@@ -69,6 +69,19 @@ def prepare_kit(game):
     subprocess.run(['git', '-C', kit, 'apply',
                     ROOT / 'patches/recomp-kit-loading-and-labels.patch'], check=True)
 
+    # The game owns the overrides. Keep its existing loading poll in the
+    # call chain and leave the kit and generated translation untouched.
+    for name in ('loading_overrides.h', 'script_stream.cpp', 'script_stream_tests.cpp',
+                 'script_stream.cmake'):
+        shutil.copyfile(ROOT / 'native/performance' / name, game / name)
+    overrides = game / 'browser_overrides.h'
+    source = overrides.read_text()
+    if '#define FN_004f6080 majesty_browser_loading_poll' not in source:
+        raise ValueError('Unexpected Gold HD loading poll')
+    overrides.write_text(source + '\n#ifdef MAJESTY_WEB_LOADING\n#include "loading_overrides.h"\n#endif\n')
+    with (game / 'tests/CMakeLists.txt').open('a') as cmake:
+        cmake.write('\ninclude("${RECOMP_GAME_DIR}/script_stream.cmake")\n')
+
     presenter = kit / 'host/present_thread.cpp'
     presenter.write_text(script('prepare-composite-pool-browser-engine')['pooled_presenter'](
         presenter.read_text()))
@@ -89,12 +102,14 @@ def restore_core(game, player):
     # from the qualified .data package and verify both inputs before using offsets.
     proof = json.loads((ROOT / 'deploy/guild-usability-verification.json').read_text())
     release = json.loads((ROOT / 'deploy/visible-names-release.json').read_text())
-    current = json.loads((ROOT / 'deploy/loading-and-labels-release.json').read_text())
+    labels = json.loads((ROOT / 'deploy/loading-and-labels-release.json').read_text())
+    current = json.loads((ROOT / 'deploy/script-stream-release.json').read_text())
     data = checked((player / 'MajestyRecomp.data').read_bytes(),
                    proof['engine']['MajestyRecomp.data']['sha256'], 'MajestyRecomp.data')
     raw = (player / 'MajestyRecomp.js').read_bytes()
     if hashlib.sha256(raw).hexdigest() not in (proof['engine']['MajestyRecomp.js']['sha256'],
                                               release['payloads']['MajestyRecomp.js']['sha256'],
+                                              labels['payloads']['MajestyRecomp.js']['sha256'],
                                               current['payloads']['MajestyRecomp.js']['sha256']):
         raise ValueError('Unexpected MajestyRecomp.js checksum')
     glue = raw.decode()

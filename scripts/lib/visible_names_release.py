@@ -27,7 +27,8 @@ def install(root, output):
     glue = prior[BUNDLE + 'MajestyRecomp.js']['sha256']
     for version, checks in (('visible-names', ('saveReload',)),
                             ('loading-and-labels', ('loadExistingSave', 'names', 'healthBars',
-                                                    'originalImportsAndExportsMatch'))):
+                                                    'originalImportsAndExportsMatch')),
+                            ('script-stream', ('newMissionLaunch', 'originalImportsAndExportsMatch'))):
         release = json.loads((root / f'deploy/{version}-release.json').read_text())
         proof = release['verification']
         commit = release['assetCommit']
