@@ -1,0 +1,78 @@
+diff --git a/dx/tests/dx_tests.cpp b/dx/tests/dx_tests.cpp
+index 7771a52..7d1886b 100644
+--- a/dx/tests/dx_tests.cpp
++++ b/dx/tests/dx_tests.cpp
+@@ -2885,6 +2885,44 @@ static void test_lock_write_tracking() {
+     CHECK_EQ(record_rows(&y0, &h), 1u);
+     CHECK_EQ(y0, 10);
+     CHECK_EQ(h, 1);
++
++    // These reads return in EAX without touching surface memory. As above,
++    // the raw store detects a scan beyond the two translated writes.
++    reset_ddraw_for_test();
++    CHECK_EQ(call_method(rt, S_Lock, {0, desc, DDLOCK_WAIT, 0}), DD_OK);
++    const uint32_t thread = call_shim(tramp("KERNEL32.dll", "GetCurrentThreadId"), {});
++    wr8(o->pixels + 25 * o->pitch + 4, 7);
++    call_shim(tramp("WINMM.dll", "timeGetTime"), {});
++    wr8(o->pixels + 25 * o->pitch + 8, 8);
++    CHECK_EQ(call_shim(tramp("KERNEL32.dll", "GetCurrentThreadId"), {}), thread);
++    call_shim(tramp("_INMM.dll", "timeGetTime"), {});
++    gm_ptr(o->pixels + 59 * o->pitch + 6)[0] = 7;
++    CHECK_EQ(call_method(rt, S_Unlock, {0}), DD_OK);
++    const HostFrameHandle frame = host_frame_current();
++    CHECK_EQ(host_frame_record_count(frame), 2u);
++    if (host_frame_record_count(frame) == 2) {
++        CHECK_EQ(host_frame_record(frame, 0)->dst_y, 25);
++        CHECK_EQ(host_frame_record(frame, 1)->dst_y, 25);
++    }
++
++    // A replacement clock can call back into the host. Preserve the full
++    // comparison, even if harmless queries follow it.
++    reset_ddraw_for_test();
++    static uint32_t clock_pixel;
++    clock_pixel = o->pixels + 37 * o->pitch + 7;
++    host_set_time_source([]() -> uint32_t {
++        gm_ptr(clock_pixel)[0] = 11;
++        return 1234;
++    });
++    CHECK_EQ(call_method(rt, S_Lock, {0, desc, DDLOCK_WAIT, 0}), DD_OK);
++    CHECK_EQ(call_shim(tramp("WINMM.dll", "timeGetTime"), {}), 1234u);
++    host_clear_time_source();
++    call_shim(tramp("KERNEL32.dll", "GetCurrentThreadId"), {});
++    CHECK_EQ(call_method(rt, S_Unlock, {0}), DD_OK);
++    CHECK_EQ(record_rows(&y0, &h), 1u);
++    CHECK_EQ(y0, 37);
++    CHECK_EQ(h, 1);
++
+     call_shim(tramp("KERNEL32.dll", "DeleteCriticalSection"), {cs});
+     CHECK_EQ(g_dirty_count, 0u); // every range closed with its lock
+     reset_ddraw_for_test();
+diff --git a/runtime/kernel32.cpp b/runtime/kernel32.cpp
+index ca84e2a..e6c45f5 100644
+--- a/runtime/kernel32.cpp
++++ b/runtime/kernel32.cpp
+@@ -3405,6 +3405,9 @@ void k_GetCurrentProcess(X86 *c) {
+     set_eax(c, 0xffffffffu);
+ }
+ void k_GetCurrentThreadId(X86 *c) {
++    // Reading the running thread ID writes only EAX. Keep the tracked
++    // DirectDraw store span intact when this happens inside a surface lock.
++    imports_call_leaves_surfaces();
+     set_eax(c, cur_thread_id());
+ }
+ void k_GetThreadPriority(X86 *c) {
+diff --git a/runtime/misc.cpp b/runtime/misc.cpp
+index 3c955d7..9158f0e 100644
+--- a/runtime/misc.cpp
++++ b/runtime/misc.cpp
+@@ -1099,6 +1099,10 @@ std::map<uint32_t, MmTimer> &timers() {
+ uint32_t g_next_timer_id = 1;
+
+ void m_timeGetTime(X86 *c) {
++    // Ordinary time reads and the pinned counter cannot write pixels. A
++    // custom clock (including the boot host's tick) may run arbitrary work.
++    if (!g_time_source || g_time_source == pinned_millis)
++        imports_call_leaves_surfaces();
+     host_note_cadence("timeGetTime");
+     set_eax(c, host_millis());
+ }

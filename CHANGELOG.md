@@ -1,5 +1,9 @@
 # Changelog
 
+## Visible name performance — native source only (unreleased)
+
+- Preserve DirectDraw row tracking across thread ID and ordinary clock reads. Keep custom clock callbacks on the full comparison path. The [headless benchmark](docs/browser-gameplay-performance.md#visible-unit-names-and-directdraw-row-tracking) measures sparse label writes. The hosted engine and name display settings are unchanged.
+
 ## Browser startup and high-level durability — December 17, 2026 (unreleased)
 
 - Recompile community scripts with one definition per file. Local startup with an installed collection fell from 24.96 to 12.08 seconds. Keep direct entry and centered loading at the root.

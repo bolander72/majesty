@@ -5,6 +5,78 @@ uncaught guest exits. The earlier Alchemist missing-campaign-functions fix and
 fog fix remain enabled. A generic guest exit code does not identify the cause
 of a later unrelated crash.
 
+## Visible unit names and DirectDraw row tracking
+
+This is a native source change. The hosted WASM still has SHA-256
+`e37eb16601316c3322018e54391414bee3c63bb92366921b3dabd6ba0bb1c1f8`.
+The [previous browser trial](majesty-performance-audit.md#scrolling-with-185-heroes)
+measured 37.87 fresh compositions/s with names visible and 66.42 with them
+hidden. That comparison motivated this work. It does not predict the new FPS.
+
+The earlier profile sampled the original offscreen unlock at `005181b0`.
+The original image also calls `timeGetTime` at `00527d66` and conditionally
+calls `GetCurrentThreadId` at `00537ba5`. Sampling cannot determine how often
+these calls fall inside a name draw's surface lock.
+
+DirectDraw tracks the span of translated stores between Lock and Unlock.
+When an import might have written pixels outside that span, Unlock compares
+the entire locked rectangle. A 1920 × 1080 16-bit surface occupies 4,147,200
+bytes. A label confined to ten rows needs at most 38,400 bytes per image for
+the initial row comparison. The original code can lose this advantage even
+when the only intervening import is a clock or thread ID lookup.
+
+`patches/recomp-kit-text-row-tracking.patch` uses the kit's existing
+`imports_call_leaves_surfaces()` contract for thread ID and ordinary or pinned
+millisecond reads. The clock, trace calls, return values and scheduler run as
+before. Custom clocks can invoke host work and retain the full comparison.
+A regression test includes a clock callback that writes an untracked pixel.
+The patch leaves names, health bars, fonts, simulation and saves unchanged.
+
+### Reproduce without launching the game
+
+Run `scripts/test-text-row-tracking.sh` from a checkout with the pinned
+upstream repositories, kit build dependencies and a kit-ready Python.
+Set `PYTHON` to its absolute path if using a different virtual environment.
+The script creates a private directory under `output/` and uses the official
+single-job test driver. CMake can fetch SDL and glslang on first use.
+It disables FFmpeg, retains the original offline DirectX target and applies
+the browser patch's runtime, COM registrations and test driver. This avoids
+the missing `dx/directplay.cpp` dependency in the full browser source setup.
+
+The optional `recomp-kit-text-row-bench.patch` lives only in the test copy.
+The benchmark uses 185 separate full-surface locks, one clock and thread
+query per lock, and sparse stores in 96 × 10 rectangles. Each update changes
+the ink. The test checks all 22,200 recorded spans, their locations and the
+payload bytes outside the timed region. Each test run warms once, then times
+five iterations. There are two runs per build. These synthetic patterns are
+a favorable case for tracking. They omit font layout, simulation, GPU work
+and presentation. The hosted CPU snapshot path can also change this cost.
+
+In a local macOS run, the median fell from **22.303 ms to 3.761 ms**
+for 185 simulated label updates (83% less time in this workload). Each
+candidate run passed 682,868 checks with the benchmark enabled. The
+tracking patch alone passed 141,175 DirectX checks. With the verified game
+executable, the runtime suite reported 2,274 checks, zero failures and three
+skips for absent data imports, an auxiliary DLL and string resources.
+
+### Browser release gate
+
+`scripts/setup.sh` applies the runtime change to new source builds. Git
+deployments serve the existing verified engine. Before publishing a new one,
+the engine maintainer needs the matched private engine workspace, including
+the missing DirectPlay source, original resources and build inputs. Apply
+the tracking patch once to its kit, use the official one-job web build
+(`tools/build.py --target web --jobs 1` from the game directory), and retain
+the previous qualified build and release manifests.
+
+Compare the same 185-hero input with both labels and bars visible at 1080p.
+Use the bounded [fresh-frame probe](majesty-performance-audit.md#scrolling-with-185-heroes)
+to check scrolling rate and long gaps. Check for stale labels, resizing,
+selection, and save/reload. Publish the new engine, matching glue, assets
+and verified player bindings together only after qualification. Restore the
+previous bound release together if any of these checks regress. No player
+data migration or profile reset is needed.
+
 ## Reuse completed GPU composites
 
 The October 19 investigation traced recurring allocations to
