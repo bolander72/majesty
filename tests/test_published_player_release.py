@@ -22,6 +22,8 @@ class PublishedPlayerTests(unittest.TestCase):
         (output / 'static/index.html').write_bytes(b'older player')
         (output / 'static/unchanged').write_bytes(b'preserve')
         before = policy.inventory(output)
+        for name, (old, _) in policy.PLAYER_MODULES.items():
+            before[name] = dict(bytes=100, sha256=old)
         after = copy.deepcopy(before)
         after['static/index.html'] = policy.digest(b'published player')
         qualification = json.loads((ROOT / 'deploy/guild-usability-verification.json').read_bytes())
@@ -40,7 +42,24 @@ class PublishedPlayerTests(unittest.TestCase):
                          sourceRelease=dict(path='deploy/release.json', **policy.digest(release_raw)),
                          productionVerification=dict(path='deploy/verified.json', **policy.digest(production_raw)))
         (root / 'deploy/published-player-release.json').write_text(json.dumps(published))
+        for name in policy.PLAYER_MODULES:
+            source = Path('web') / Path(name).relative_to('static')
+            raw = (ROOT / source).read_bytes()
+            for target in (root / source, output / name):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(raw)
+            after[name] = policy.digest(raw)
         return output, after
+
+    def test_unreviewed_shared_module_fails_before_downloading(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            output, _ = self.fixture(root)
+            (root / 'web/world/sha256.mjs').write_text('changed')
+            with patch.object(policy.urllib.request, 'urlopen') as fetch:
+                with self.assertRaisesRegex(ValueError, 'module bindings'):
+                    policy.install(root, output)
+                fetch.assert_not_called()
 
     def test_git_build_advances_to_the_published_player_and_preserves_other_files(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -1,0 +1,39 @@
+// Two intelligence-based support classes can roll minimum HP at every level.
+// Leave ordinary levels alone. From level 100, check the floor only once
+// per level, without rerolling, restoring damage, or changing a dead unit.
+function MJP_Support_Health(agent Hero)
+declare
+    integer Rank, Maximum, Difference;
+begin
+    Rank = $GetAttribute(Hero, #ATTRIB_ExperienceLevel);
+    if (Rank < 100 || Rank > 1000) return;
+    if (Hero's "Title" != "Spellsinger" && Hero's "Title" != "Troubadour") return;
+    if ($HasAttribute("MJPSupportHealthLevel", Hero))
+        if (Hero's "MJPSupportHealthLevel" >= Rank) return;
+    if ($IsDead(Hero) || $GetAttribute(Hero, #ATTRIB_HP) < 1) return;
+    Maximum = $GetAttribute(Hero, #ATTRIB_MaxHP);
+    if (Maximum < 1) return;
+    Difference = Rank * 4 - Maximum;
+    if (Difference > 0) begin
+        $AdjustAttribute(Hero, #ATTRIB_MaxHP, Difference);
+        $AdjustAttribute(Hero, #ATTRIB_HP, Difference);
+    end
+    if ($HasAttribute("MJPSupportHealthLevel", Hero))
+        Hero's "MJPSupportHealthLevel" = Rank;
+    else
+        $AddAttribute(Hero, "MJPSupportHealthLevel", "integer", Rank);
+end
+
+// Use the same threshold as the stock retreat rule, including equality.
+// The shipped engine's stock lookup table cannot be changed by a script pack.
+function MJP_Support_Low_HP(agent Hero) is boolean
+declare
+    integer HP, Maximum;
+begin
+    HP = $GetAttribute(Hero, #ATTRIB_HP);
+    Maximum = $GetAttribute(Hero, #ATTRIB_MaxHP);
+    if (Maximum < 1) return TRUE;
+    if (HP < 1) return TRUE;
+    if (HP < 20972) return ((HP * 100) / Maximum) <= Hero's "PercentageHPRetreat";
+    return $MJP_Health_Percent(HP, Maximum) <= Hero's "PercentageHPRetreat";
+end

@@ -6,6 +6,27 @@ import re
 import urllib.request
 
 
+# Reviewed changes to modules shared by both sides of the archived release.
+# Bind both versions explicitly so drift in the source or archive still fails.
+PLAYER_MODULES = {
+    'static/hosting/menu-text.mjs': (
+        '4df606b8e972562b44fd5fc4548002062c098d0b94e759b7a19c8a50c3c60147',
+        'bf7a9e039311fe38c7e2f0b3cb21ffb56f4173775e0c95612366cb999c79077f'),
+    'static/hosting/runtime-safety.mjs': (
+        '8aeb894daa1efb53bb36a4938107710a97f9cc8a8e90ab0e41bee4ca8857dcbe',
+        '9df9243554ceeeb12224c963e4c881d659ef678bff69bef0e2a1f0dda3fc9437'),
+    'static/hosting/asset-url.mjs': (
+        '31f8e1bbf844d58d2164cb8bbe9ef974d369a92e94c2a6a54ae8c40e7bb415a8',
+        '4e7c9103ca9863d18501a84944586e67b526c7509d8447eb2cba54a7c5dcbc15'),
+    'static/hosting/derived-assets.mjs': (
+        '3a382e42e11895370c51301b5e2eb7dc646b637a98791494e25fb5c3c3e7839b',
+        '789d579c150121ad6b3fbefbb0a5e3a2fe581adfe35969b307397d5db2b9c907'),
+    'static/world/sha256.mjs': (
+        '04e06aa9c5ce5f6c223879d12c33f9a2f098b9a931940010c9d1ebbc73e55649',
+        '2f76810fbabda9345ff68a32b488a32095e7b68ef1704825cf3e901c69d72b5d'),
+}
+
+
 def digest(raw):
     return dict(bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
 
@@ -53,6 +74,12 @@ def install(root, output):
                 'darkPaladinArtUnchanged', 'ownedBrowsersClosed'))):
         raise ValueError('Require the previously published, save-compatible player qualification')
     before, after = published['baselineFiles'], release['productionFiles']
+    for name, (old, new) in PLAYER_MODULES.items():
+        source = digest((root / 'web' / Path(name).relative_to('static')).read_bytes())
+        if (name not in before or before[name] != after.get(name) or before[name]['sha256'] != old
+                or source['sha256'] != new or name in release['payloads']):
+            raise ValueError('Review player module bindings: ' + name)
+        before[name] = after[name] = source
     if inventory(output) != before:
         raise ValueError('Review the baseline before advancing the published player')
     changed = {name for name in after if before.get(name) != after[name]}
@@ -77,4 +104,4 @@ def install(root, output):
         local_file(output, name).write_bytes(raw)
     if inventory(output) != after:
         raise ValueError('Build differs from the qualified published player')
-    print('Applied published guild-usability player; root launch and cached content agree.')
+    print('Applied published guild-usability player with verified browser modules.')

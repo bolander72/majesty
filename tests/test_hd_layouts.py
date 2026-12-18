@@ -1,4 +1,5 @@
 """Validate generated HUD geometry against the user's owned native layout."""
+import hashlib
 from pathlib import Path
 import struct
 import sys
@@ -16,6 +17,16 @@ class LayoutTests(unittest.TestCase):
     def setUp(self):
         self.source = SOURCE.read_bytes()
         self.entries = cam_entries(self.source)
+
+    def test_profile_cleanup_recognizes_only_the_generated_1080p_layout(self):
+        # Mirror browser_viewport.cpp's version label and single-player HUD.
+        source = self.source.replace(b"Version #", b" " * 9, 1)
+        generated = responsive_layout(self.source, 1920, 1080)
+        generated = generated.replace(b"Version #", b" " * 9, 1)
+        self.assertNotEqual(generated, source)
+        cleanup = (ROOT / "web/hosting/menu-text.mjs").read_text()
+        for name, data in (("originalLayout", self.source), ("generatedLayout", generated)):
+            self.assertIn(f"const {name} = '{hashlib.sha256(data).hexdigest()}'", cleanup)
 
     def test_world_and_edge_controls_use_the_selected_dimensions(self):
         for width, height in MODES:

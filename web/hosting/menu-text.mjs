@@ -6,10 +6,41 @@ const generated = [
   ['Data/mx_textdata.cam', 'f323ed5534b0cc76456ef06a39d95b9c1a02de33667ad3dcafd5986493605d0d'],
   ['DataMX/mx_textdata.cam', 'f323ed5534b0cc76456ef06a39d95b9c1a02de33667ad3dcafd5986493605d0d'],
 ];
+// At exactly 1080p the renderer writes its single-panel HUD under the same
+// relative name as the original template. On the next launch the profile
+// wins lookup, fails the source hash check and triggers a retry every frame.
+const templateName = 'UIData_1920_1080.dat';
+const originalLayout = '8f78769a4d4dfec01fd671dc308cd33b1ecacc3cc36c957f4f35743a40932c04';
+const generatedLayout = '1b3cc7452881501288dbcc63bd41804b6aa426de3929705f1402f2604bd1494c';
 const fileHash = async file => [...new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()))]
   .map(n => n.toString(16).padStart(2, '0')).join('');
 
-export async function removeMenuTextShadows({profilePath, storage = navigator.storage, signal,
+async function removeGeneratedLayout(profile, game, digest, signal) {
+  if (!game) return 0;
+  signal?.throwIfAborted();
+  try {
+    const data = await profile.getDirectoryHandle('Data');
+    const file = await (await data.getFileHandle(templateName)).getFile();
+    if (file.size !== 42687) return 0;
+    // Never remove a profile layout unless we can fall back to the exact
+    // installed source expected by browser_viewport.cpp.
+    const originalData = await game.getDirectoryHandle('Data');
+    const source = await (await originalData.getFileHandle(templateName)).getFile();
+    if (source.size !== 44227 || await digest(source) !== originalLayout) return 0;
+    const current = await (await data.getFileHandle(templateName)).getFile();
+    if (current.size !== file.size || await digest(current) !== generatedLayout) return 0;
+    signal?.throwIfAborted();
+    await data.removeEntry(templateName);
+    return 1;
+  } catch (error) {
+    // An absent, customized or in-use layout must not interrupt game launch.
+    if (['NotFoundError', 'TypeMismatchError', 'NoModificationAllowedError', 'NotReadableError'].includes(error.name))
+      return 0;
+    throw error;
+  }
+}
+
+export async function removeMenuTextShadows({profilePath, game, storage = navigator.storage, signal,
   digest = fileHash} = {}) {
   if (!/^majesty\/profile(?:\/[a-zA-Z0-9_-]{1,80})*$/.test(profilePath))
     throw Error('Invalid menu presentation profile');
@@ -32,5 +63,5 @@ export async function removeMenuTextShadows({profilePath, storage = navigator.st
     await parent.removeEntry(name);
     removed++;
   }
-  return removed;
+  return removed + await removeGeneratedLayout(profile, game, digest, signal);
 }

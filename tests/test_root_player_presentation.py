@@ -40,6 +40,23 @@ const assert = require('node:assert/strict');
   assert.equal(starts, 1);
 })().catch(error => {console.error(error); process.exitCode = 1;});''')
 
+    def test_root_skips_the_optional_world_graph_and_preserves_query_modes(self):
+        code = re.search(r'<script type="module">(.*?)</script>', policy.LOAD_ON_REQUEST, re.S)[1]
+        self.node('''const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const optional = ''' + json.dumps(code.replace('import(', 'load(')) + ''';
+for (const [search, expected] of [
+  ['', []],
+  ['?world=a', ['native']],
+  ['?RECOMP_RULE_FRONTIER_SESSION=invalid', ['native']],
+  ['?RECOMP_MEMORY_DEBUG=1', ['native', 'resources']],
+]) {
+  const seen = [];
+  vm.runInNewContext(optional, {location: {search}, URLSearchParams,
+    load: path => seen.push(path.split('/').pop().split('.')[0])});
+  assert.deepEqual(seen, expected);
+}''')
+
     def test_legacy_links_keep_profile_and_fragment_at_the_root(self):
         code = re.search(r'<script>(.*?)</script>', policy.LEGACY_ENTRY, re.S)[1]
         self.node('''const vm = require('node:vm');

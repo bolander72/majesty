@@ -1,5 +1,14 @@
 # Changelog
 
+## Browser startup and high-level durability — December 17, 2026 (unreleased)
+
+- Recompile community scripts with one definition per file. Local startup with an installed collection fell from 24.96 to 12.08 seconds. Keep direct entry and centered loading at the root.
+- Reuse identical verified downloads across editions, stream archive hashes with fewer copies and skip unused Frontier modules on ordinary launches.
+- Share WebGPU completion requests for identical queued work. A 65-hero trial held near 29 fresh frames per second before and after the change.
+- Correct large HP percentages in community retreat and healing decisions. Give living Spellsingers and Troubadours at levels 100–1,000 a maximum HP floor of four times their level while preserving existing injuries.
+- Fix repeated layout rebuilds after a 1080p session. Verify scrolling and save/reload with 185 heroes.
+- Document [measurements, save checks and remaining limits](docs/majesty-performance-audit.md).
+
 ## Bards Hall world scale — November 12, 2026
 
 - Publish Bards Hall at 70% of its previous width and height in all three tiers, with matching placement geometry and animation attachments. Preserve framed sidebar artwork, other guilds, gameplay libraries and existing saves.

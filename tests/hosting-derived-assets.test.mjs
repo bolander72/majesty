@@ -133,3 +133,40 @@ test('case-folded resource collisions cannot enter a native content collection',
   await assert.rejects(buildDerivedFiles([exe, {...exe, path: 'majestyhd - old.exe'}], {patches: []}),
     /complete original game/);
 });
+
+test('both editions share one verified download and retain their own file names', async () => {
+  const config = new File(['original'], 'config');
+  const base = [{path: 'MajestyHD - Old.exe', file: new File(['exe'], 'exe')},
+    {path: 'DataMX/mx_miscdata.cam', file: config}];
+  const sha256 = createHash('sha256').update('abc').digest('hex');
+  const recipe = {patches: ['Data/song', 'DataMX/song', 'DataMX/other'].map(path =>
+    ({path, url: path, bytes: 3, sha256}))};
+  let downloads = 0, hashes = 0;
+  const options = {
+    fetchFile: async () => { downloads++; return new Response('abc'); },
+    hashFile: file => {
+      if (file === config) return '14adacc16a0340f14cf951d933cf10b9bb08b770d189e8591660aebebfac3fb3';
+      hashes++;
+      return hashBlob(file);
+    },
+  };
+  const files = (await buildDerivedFiles(base, recipe, options)).slice(2);
+  assert.deepEqual([downloads, hashes], [1, 1]);
+  assert.deepEqual(files.map(x => x.file.name), ['song', 'song', 'other']);
+  assert.equal(files[0].file, files[1].file);
+  assert.equal(await files[2].file.text(), 'abc');
+  await assert.rejects(buildDerivedFiles(base, recipe,
+    {...options, fetchFile: async () => new Response('bad')}), /verification/);
+  recipe.patches[1].bytes = 4;
+  await assert.rejects(buildDerivedFiles(base, recipe, options), /size/);
+  await assert.rejects(buildDerivedFiles(base, recipe,
+    {...options, signal: AbortSignal.abort()}), {name: 'AbortError'});
+});
+
+test('local delivery accepts only the one pinned compiler output', async () => {
+  const {assetUrl} = await import('../web/hosting/asset-url.mjs');
+  const pinned = '/hosting/26fe198c8b3baa52f7a18596dcc47d0cdf7aef25de7cc6a8f29f22526337c45e.bcd';
+  assert.equal(assetUrl(pinned), pinned);
+  for (const url of [pinned + '?other', '//' + pinned, '/hosting/../other.bcd', pinned.replace('26fe', '36fe')])
+    assert.throws(() => assetUrl(url));
+});

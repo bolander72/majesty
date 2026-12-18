@@ -22,6 +22,12 @@ immutable download manifests on `main`. Personal saves, credentials, generated
 translations and local trial output are excluded. See
 [GitHub asset distribution](docs/github-assets.md).
 
+See the [performance and hero durability audit](docs/majesty-performance-audit.md)
+for startup measurements, save checks with up to 185 heroes and high-level
+Spellsinger and Troubadour health rules. For faster scrolling in a crowd,
+use the lower of the two person icons beside the minimap to hide unit names.
+The upper button controls health bars separately.
+
 ## Current content milestone
 
 Lost Trail, Wayfinder and Trail Lodge were retired at Mike's request; their
@@ -55,9 +61,9 @@ file/save management outside the normal game entry.
 
 Imports and saves belong to their website origin. A localhost collection is
 separate from the hosted domain; use the player backup page to carry existing
-saves across. No login is required. The static deployment contains the engine and frontend;
-the classic asset bundle and content are delivered directly from the public
-GitHub asset branch. Seventeen small files stream into the unchanged original
+saves across. No login is required. The Git build serves the engine, frontend
+and compact community script library together. The original game and other
+content come from the public GitHub asset branch. Seventeen parts stream into the original
 ZIP, with per-part and whole-archive SHA256 verification. Player saves stay local.
 The multiplayer relay still requires its own production hosting/configuration;
 this static deployment does not establish public co-op readiness.
